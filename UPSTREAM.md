@@ -4,8 +4,6 @@ Mods by other authors live under `plugins/` as git subtrees. Each original has a
 
 | Mod | Remote | Branch |
 |---|---|---|
-| pinboard | `upstream-pinboard` → sirkitree/pinboard | `main` |
-| buffer-pane | `upstream-buffer-pane` → meganemura/buffer-pane | `main` |
 | flightdeck | `upstream-flightdeck` → scasella/claude-flightdeck | `main` |
 | secret-redactor | `upstream-function-hooks` → ray-amjad/awesome-claude-code-function-hooks | `main`, folder `plugins/secret-redactor` |
 | kindex | `upstream-kindex` → wandercom/kindex | `main`, squashed |
@@ -13,22 +11,22 @@ Mods by other authors live under `plugins/` as git subtrees. Each original has a
 A fresh clone needs the remotes added again:
 
 ```sh
-git remote add upstream-pinboard https://github.com/sirkitree/pinboard.git
-git remote add upstream-buffer-pane https://github.com/meganemura/buffer-pane.git
 git remote add upstream-flightdeck https://github.com/scasella/claude-flightdeck.git
 git remote add upstream-function-hooks https://github.com/ray-amjad/awesome-claude-code-function-hooks.git
 git remote add upstream-kindex https://github.com/wandercom/kindex.git
-for r in upstream-pinboard upstream-buffer-pane upstream-flightdeck upstream-function-hooks upstream-kindex; do git remote set-url --push $r DISABLED; done
+for r in upstream-flightdeck upstream-function-hooks upstream-kindex; do git remote set-url --push $r DISABLED; done
 ```
 
-## Whole-repo mods (pinboard, buffer-pane, flightdeck)
+## flightdeck (whole repo)
 
 ```sh
-git fetch upstream-pinboard
-git subtree pull --prefix=plugins/pinboard upstream-pinboard main
+git fetch upstream-flightdeck
+git subtree pull --prefix=plugins/flightdeck upstream-flightdeck main
 ```
 
-Swap in `buffer-pane` / `flightdeck` for the others. Resolve any conflicts with my own changes, run `claude plugin test plugins/<mod>`, then push.
+Resolve any conflicts with my own changes, run `claude plugin test plugins/flightdeck`, then push.
+
+Pinboard (sirkitree/pinboard) was folded into Flightdeck on 2026-10-23 as `plugins/flightdeck/hooks/pinboard.tsx` and no longer tracks its original; its subtree history stays in this repo's git log. Buffer Pane (meganemura/buffer-pane) was removed the same day.
 
 ## secret-redactor (one folder of a bigger repo)
 

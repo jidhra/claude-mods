@@ -27,7 +27,7 @@ A Claude Code mod that puts a **◆ Mod Tools ▾** button at the bottom right o
   - Switching a mod runs `claude plugin enable|disable <id> --scope user`, then `/reload-plugins`.
   - Clean View is the exception: it stays loaded and its switch runs `/simple on|off`. If the Clean View plugin is disabled, its switch enables it.
   - **All on** / **All off** switch every listed mod at once, with a single reload.
-- **Show**: mods that have a pane (Flightdeck, Pinboard, Buffer Pane, Usage Pane) get a Show/Hide button next to their On/Off switch. **● Shown** on a green background means the pane is open, and pressing it hides the pane. **○ Hidden**, with no background, means it's closed, and pressing it opens the pane. The button runs the mod's own command (`/flightdeck open|close`, `/pinboard`, `/pinboard close`, `/buffer-pane open|close`, `/usage-pane open|close`). A mod that's switched off, or that has no pane, leaves the cell empty.
+- **Show**: mods that have a pane (Flightdeck, Usage Pane) get a Show/Hide button next to their On/Off switch. **● Shown** on a green background means the pane is open, and pressing it hides the pane. **○ Hidden**, with no background, means it's closed, and pressing it opens the pane. The button runs the mod's own command (`/flightdeck open|close`, `/usage-pane open|close`). A mod that's switched off, or that has no pane, leaves the cell empty.
   - The engine only lists a plugin's own panes, so each of those mods publishes a `paneOpen` value in its `$.state`, and Mod Tools reads it.
 
 ## Launch layout

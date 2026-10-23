@@ -46,9 +46,8 @@ function plugin(id: string, isMod = true, enabled = true): Plugin {
 const PLUGINS_SPEC = [
   'clean-view@claude-mods',
   'flightdeck@claude-mods',
-  'buffer-pane@claude-mods',
-  'pinboard@claude-mods',
   'secret-redactor@claude-mods',
+  'usage-pane@claude-mods',
 ]
 const OTHER_MODS = PLUGINS_SPEC.filter(id => id !== 'clean-view@claude-mods').sort()
 let PLUGINS: Plugin[] = []
@@ -238,8 +237,8 @@ test('MODS lists the installed mods by name, without Codex or itself', async ($,
   expect(texts).toContain('M O D S')
   expect(texts).toContain('Clean View')
   expect(texts).toContain('Flightdeck')
-  expect(texts).toContain('Buffer Pane')
-  expect(texts).toContain('Pinboard')
+  expect(texts).toContain('Usage Pane')
+  expect(texts).toContain('agent dashboard & pinboard')
   expect(texts).toContain('Secret Redactor')
   expect(texts).toContain('hides secrets & PII')
   expect(texts.some(text => /Codex|Mod Tools/.test(text))).toBe(false)
@@ -310,8 +309,8 @@ test('mod names come from plugin ids', () => {
 
 describe('show column', () => {
   test('mods with a pane get Shown (green) or Hidden; the rest leave the cell empty', async ($, on) => {
-    // Pinboard publishes that its pane is open; the other panes read closed
-    on('state.get', { plugin: 'pinboard', key: 'paneOpen' }, async () => ({ value: { value: true, version: 1 } }))
+    // Usage publishes that its pane is open; Flightdeck's reads closed
+    on('state.get', { plugin: 'usage-pane', key: 'paneOpen' }, async () => ({ value: { value: true, version: 1 } }))
     const { runs } = await start($, on)
     await openPanel($, 'terminal')
 
@@ -319,10 +318,9 @@ describe('show column', () => {
       const band = await $.ui.mount({ ...BAND, surface })
       expect(await band.find({ text: /Show/ })).toBeDefined()
       expect(await band.find({ text: /Enabled/ })).toBeDefined()
-      const pinboard = await band.find({ key: 'show:pinboard@claude-mods' })
-      expect(pinboard?.props.label).toBe(' ● Shown ')
+      const usage = await band.find({ key: 'show:usage-pane@claude-mods' })
+      expect(usage?.props.label).toBe(' ● Shown ')
       expect((await band.find({ key: 'show:flightdeck@claude-mods' }))?.props.label).toBe(' ○ Hidden ')
-      expect((await band.find({ key: 'show:buffer-pane@claude-mods' }))?.props.label).toBe(' ○ Hidden ')
       // Secret Redactor and Clean View have no pane
       expect(await band.find({ key: 'show:secret-redactor@claude-mods' })).toBeUndefined()
       expect(await band.find({ key: 'show:clean-view@claude-mods' })).toBeUndefined()
@@ -330,20 +328,20 @@ describe('show column', () => {
     }
 
     const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    await band.press({ key: 'show:pinboard@claude-mods' })
-    expect(runs).toContainEqual({ command: 'pinboard', args: 'close' })
+    await band.press({ key: 'show:usage-pane@claude-mods' })
+    expect(runs).toContainEqual({ command: 'usage-pane', args: 'close' })
     await band.press({ key: 'show:flightdeck@claude-mods' })
     expect(runs).toContainEqual({ command: 'flightdeck', args: 'open' })
     await band.unmount()
   })
 
   test('a disabled mod shows no Show button', async ($, on) => {
-    const plugins = freshPlugins().map(p => (p.id === 'pinboard@claude-mods' ? { ...p, enabled: false } : p))
+    const plugins = freshPlugins().map(p => (p.id === 'usage-pane@claude-mods' ? { ...p, enabled: false } : p))
     await start($, on, undefined, undefined, plugins)
     await openPanel($, 'terminal')
     const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await band.find({ key: 'show:pinboard@claude-mods' })).toBeUndefined()
-    expect((await band.find({ key: 'mod:pinboard@claude-mods' }))?.props.label).toBe(' ○ Off ')
+    expect(await band.find({ key: 'show:usage-pane@claude-mods' })).toBeUndefined()
+    expect((await band.find({ key: 'mod:usage-pane@claude-mods' }))?.props.label).toBe(' ○ Off ')
     await band.unmount()
   })
 })
@@ -354,26 +352,21 @@ async function settle() {
   for (let i = 0; i < 20; i += 1) await new Promise<void>(resolve => later(resolve, 0))
 }
 
-const PANE_COMMANDS = ['flightdeck', 'pinboard', 'buffer-pane', 'usage-pane']
+const PANE_COMMANDS = ['flightdeck', 'usage-pane']
 const paneRuns = (runs: Runs) => runs.filter(run => PANE_COMMANDS.includes(run.command))
 
 describe('launch', () => {
-  test('session start opens the panes in tab order: Flightdeck, Pinboard, Buffer pane, Usage', async ($, on) => {
+  test('session start opens Flightdeck alone; Usage waits to be asked', async ($, on) => {
     const { runs } = await start($, on)
     await settle()
-    expect(paneRuns(runs)).toEqual([
-      { command: 'flightdeck', args: 'open' },
-      { command: 'pinboard', args: '' },
-      { command: 'buffer-pane', args: 'open' },
-      { command: 'usage-pane', args: 'open' },
-    ])
+    expect(paneRuns(runs)).toEqual([{ command: 'flightdeck', args: 'open' }])
   })
 
   test('a pane already open is left alone', async ($, on) => {
     on('state.get', { plugin: 'flightdeck', key: 'paneOpen' }, async () => ({ value: { value: true, version: 1 } }))
     const { runs } = await start($, on)
     await settle()
-    expect(paneRuns(runs).map(run => run.command)).toEqual(['pinboard', 'buffer-pane', 'usage-pane'])
+    expect(paneRuns(runs)).toEqual([])
   })
 
   test('a second session.start (a reload) opens nothing again', async ($, on) => {
@@ -381,16 +374,16 @@ describe('launch', () => {
     await settle()
     await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
     await settle()
-    expect(paneRuns(runs)).toHaveLength(4)
+    expect(paneRuns(runs)).toHaveLength(1)
   })
 
-  test('a mod with no command is skipped and the rest still open', async ($, on) => {
-    on('command.run', { command: 'pinboard' }, async () => {
+  test('a pane mod with no command is skipped without failing the session start', async ($, on) => {
+    on('command.run', { command: 'flightdeck' }, async () => {
       throw new Error('unknown command')
     })
     const { runs } = await start($, on)
     await settle()
-    expect(paneRuns(runs).map(run => run.command)).toEqual(['flightdeck', 'buffer-pane', 'usage-pane'])
+    expect(paneRuns(runs)).toEqual([])
   })
 
   test('a session with no person at the prompt opens nothing', async ($, on) => {

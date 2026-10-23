@@ -1,25 +1,31 @@
-import { describe, expect, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+import { describe, expect, mock, test } from 'claude-code/testing'
 
-import { applyUpdate, asksUser, describeBoard, GUIDE, urlPins } from '../hooks/register'
+import { applyUpdate, asksUser, boardLine, describeBoard, GUIDE, TOOL, urlPins } from '../hooks/pinboard'
 
 const SURFACES = ['terminal', 'desktop'] as const
-const TOOL = 'mcp__pinboard__update'
-const PANE = {
-  plugin: 'pinboard',
-  component: 'Pane',
-  requestId: 'pinboard',
+
+const pane = (bodyColumns: number, placement: 'dock' | 'inline' = 'dock') => ({
+  plugin: 'flightdeck',
+  component: 'Pane' as const,
+  requestId: 'flightdeck',
   props: {
-    title: 'Pinboard',
-    isFocused: false,
-    bodyColumns: 48,
-    placement: 'dock',
-    scroll: { offset: 0, bodyRows: 40 },
+    title: 'Flightdeck',
+    isFocused: true,
+    bodyColumns,
+    placement,
+    scroll: { offset: 0, bodyRows: 70 },
     view: {},
   },
-} as const
+})
+
+const engine = (on: On) => {
+  mock.clock(on)
+  on('ui.status', () => ({ value: undefined }))
+}
 
 const texts = async (ui: { findAll: (q: { type: string }) => Promise<{ text: string }[]> }) =>
-  (await ui.findAll({ type: 'Text' })).map(t => t.text).join('')
+  (await ui.findAll({ type: 'Text' })).map(t => t.text).join('\n')
 
 describe('board', () => {
   test('updates add, check off, remove and decide by id', () => {
@@ -52,6 +58,11 @@ describe('board', () => {
     )
   })
 
+  test('the mini line counts open todos and names the active one', () => {
+    const b = applyUpdate({ todos: [], decisions: [] }, { add_todos: ['a', 'b'], start_todo: 't2', open_decisions: ['q?'] })
+    expect(boardLine({ ...b, links: [] })).toBe('pinboard 2 todo · 1 decision · ▶ b')
+  })
+
   test('a reply asks the user something when it ends on a question outside code', () => {
     expect(asksUser('Saved the draft.\n\nShould I delete it?')).toBe(true)
     expect(asksUser('Done.\n\n**Want me to go ahead?**')).toBe(true)
@@ -69,93 +80,82 @@ describe('board', () => {
   })
 })
 
-describe('session', () => {
-  test('session.start leaves the pane closed: only Flightdeck opens unasked', async ($, on) => {
-    const opened: string[] = []
-    on('session.start', (_$, e) => ({ cwd: e.cwd }))
-    on('command.register', (_$, e) => ({ value: { command: e.name } }))
-    on('tool.register', (_$, e) => ({ value: { tool: `mcp__pinboard__${e.name}` } }))
-    on('ui.open', (_$, e) => {
-      opened.push(e.id)
-      return { value: { isPlaced: true } }
-    })
-    await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
-    expect(opened).toEqual([])
-    // The first item still brings it up
-    await $.tool.call({ tool: TOOL, add_todos: ['Write it'] })
-    expect(opened).toEqual(['pinboard'])
-  })
-
-  test('the guide splits tasks by lifetime: session steps here, durable work in kindex', () => {
+describe('in Flightdeck', () => {
+  test('the guide names the Flightdeck tool and splits tasks by lifetime', () => {
+    expect(TOOL).toBe('mcp__flightdeck__pinboard')
+    expect(GUIDE).toContain(TOOL)
     expect(GUIDE).toContain('task_add')
     expect(GUIDE).toContain('outlive the session')
   })
 
-  test('the tool updates the pane and the system prompt carries the board', async ($, on) => {
-    on('ui.open', () => ({ value: { isPlaced: true } }))
+  test('an empty board takes no room', async ($, on) => {
+    engine(on)
+    const ui = await $.ui.mount({ ...pane(64), surface: 'terminal' })
+    const all = await texts(ui)
+    expect(all).not.toContain('pinboard ·')
+    expect(all).toContain('session log')
+  })
+
+  test('the tool fills the board, drawn just above the session log, and the prompt carries it', async ($, on) => {
+    engine(on)
     on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'hi', scope: 'shared' }] }))
     const first = await $.tool.call({ tool: TOOL, add_todos: ['Write it', 'Test it', 'Ship it'], open_decisions: ['Should I ship it?', 'Which owner?'] })
     expect('result' in first && first.result).toContain('d2 [?] Which owner?')
     await $.tool.call({ tool: TOOL, done_todos: ['t1'], start_todo: 't2', decide: [{ id: 'd1', answer: 'yes' }] })
     for (const surface of SURFACES) {
-      const ui = await $.ui.mount({ ...PANE, surface })
-      const all = await texts(ui)
-      // Masthead with live counts, then the legend
-      expect(all).toContain('PINBOARD · 2 TODO · 1 DECISION')
-      expect(all).toContain('■ todos')
-      expect(all).toContain('■ decisions')
-      // Finished todos fold into one line; the active one is marked, accented and bold
-      expect(all).toContain('✓ 1 done')
-      expect(all).not.toContain('Write it')
-      expect(all).toContain('▶ Test it')
-      const active = await ui.find({ type: 'Text', text: 'Test it' })
-      expect(active?.props.color).toBe('claude')
-      expect(active?.props.bold).toBe(true)
-      // Section cards: todos with a progress gauge, decisions in amber
-      expect(all).toContain('TODOS · 2 open')
-      expect(all).toContain('▰▰▰▱▱▱▱▱ 1/3')
-      expect(all).toContain('DECISIONS · needs you')
-      expect((await ui.find({ type: 'Text', text: '? ' }))?.props.color).toBe('warning')
-      expect(all).toContain('○ Ship it')
-      expect(all).toContain('1/3')
-      expect(all).toContain('? Which owner?')
-      expect(all).not.toContain('Should I ship it?')
-      // The bullet sits apart from wrapping text, so a second line indents under the text
-      expect((await ui.find({ type: 'Text', text: 'Which owner?' }))?.props.wrap).toBe('wrap')
-      await ui.unmount()
+      for (const cols of [64, 120]) {
+        const ui = await $.ui.mount({ ...pane(cols), surface })
+        const all = await texts(ui)
+        expect(all).toContain('pinboard · 2 todo · 1 decision')
+        expect(all).toContain('▰▰▰▱▱▱▱▱')
+        expect(all).toContain('✓ ')
+        expect(all).toContain('1 done')
+        expect(all).not.toContain('Write it')
+        const active = await ui.find({ type: 'Text', text: 'Test it' })
+        expect(active?.props.color).toBe('claude')
+        expect(active?.props.bold).toBe(true)
+        expect(all).toContain('Ship it')
+        expect(all).toContain('Which owner?')
+        expect(all).not.toContain('Should I ship it?')
+        // Directly above the session log, in both the narrow and the wide layout
+        const board = all.indexOf('pinboard · 2 todo')
+        const log = all.indexOf('session log')
+        expect(board >= 0 && log > board).toBe(true)
+        expect(all.slice(board, log)).toContain('Which owner?')
+        expect(all.slice(board, log)).not.toContain('permissions')
+        await ui.unmount()
+      }
     }
     const { sections } = await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: [], tools: [], outputStyle: null, traits: [] })
+    expect(sections.map(s => s.id)).toEqual(['intro', 'flightdeck:pinboard-guide', 'flightdeck:pinboard-board'])
     expect(sections.at(-1)?.text).toBe('Pinboard now:\nt1 [x] Write it\nt2 [>] Test it\nt3 [ ] Ship it\nd2 [?] Which owner?')
   })
 
-  test('the system prompt tells Claude Pinboard is the task tracker', async ($, on) => {
-    on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'hi', scope: 'shared' }] }))
-    const { sections } = await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: [], tools: [], outputStyle: null, traits: [] })
-    expect(sections.map(s => s.id)).toEqual(['intro', 'pinboard:guide', 'pinboard:board'])
-    const guide = sections.find(s => s.id === 'pinboard:guide')?.text ?? ''
-    expect(guide).toBe(GUIDE)
-    expect(guide).toContain('task tracker')
-    expect(guide).toContain('2+ steps')
-    expect(guide).toContain('mcp__pinboard__update')
-    expect(guide).toContain('ToolSearch')
-    for (const field of ['start_todo', 'done_todos', 'open_decisions']) expect(guide).toContain(field)
+  test('inline, the board is one line of the summary', async ($, on) => {
+    engine(on)
+    await $.tool.call({ tool: TOOL, add_todos: ['a'], start_todo: 't1' })
+    const ui = await $.ui.mount({ ...pane(80, 'inline'), surface: 'terminal' })
+    expect(await ui.find({ text: 'pinboard 1 todo · 0 decisions · ▶ a' })).toBeDefined()
   })
 
-  test('an empty board shows one faint card', async $ => {
-    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-    const all = await texts(ui)
-    expect(all).toContain('PINBOARD · 0 TODO · 0 DECISIONS')
-    expect(all).toContain('nothing yet')
-    expect((await ui.find({ type: 'Text', text: 'nothing yet' }))?.props.color).toBe('subtle')
+  test('/clear empties the board', async ($, on) => {
+    engine(on)
+    on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+    await $.tool.call({ tool: TOOL, add_todos: ['a'] })
+    await $.session.end({ reason: 'clear', sessionId: 's' } as never)
+    const ui = await $.ui.mount({ ...pane(64), surface: 'terminal' })
+    expect(await texts(ui)).not.toContain('pinboard ·')
+  })
+
+  test('subagents cannot write the board', async $ => {
+    const ran = await $.tool.call({ tool: TOOL, add_todos: ['x'], agentId: 'a1' } as never)
+    expect('deny' in ran && ran.deny).toContain('Only the main conversation')
   })
 
   test('a question left only in the reply sends Claude back once to pin it', async ($, on) => {
-    on('ui.open', () => ({ value: { isPlaced: true } }))
-    // The settings hooks beneath have nothing to say
     on('classic.Stop', () => ({}))
     const asking = { stop_hook_active: false, last_assistant_message: 'Draft saved.\n\nShould I delete the old one?' }
-    expect((await $.classic.Stop(asking)).block).toContain('open_decisions')
-    // Once, so a rhetorical question can still end the turn
+    expect((await $.classic.Stop(asking)).block).toContain(TOOL)
     expect((await $.classic.Stop({ ...asking, stop_hook_active: true })).block).toBeUndefined()
     expect((await $.classic.Stop({ ...asking, last_assistant_message: 'Draft saved.' })).block).toBeUndefined()
     await $.tool.call({ tool: TOOL, open_decisions: ['Delete the old draft?'] })
@@ -164,7 +164,7 @@ describe('session', () => {
 
   test('the tool call shows as one dim line in the transcript', async $ => {
     const ui = await $.ui.mount({
-      plugin: 'pinboard',
+      plugin: 'flightdeck',
       surface: 'terminal',
       component: 'ToolUse',
       props: { tool_use_id: 'u1', tool: TOOL, input: { add_todos: ['a', 'b'], decide: [{ id: 'd1', answer: 'x' }] }, isRunning: false, isErrored: false, isInterrupted: false },
@@ -172,23 +172,22 @@ describe('session', () => {
     expect(await texts(ui)).toBe('Pinboard: +2 todo, 1 decided')
   })
 
-  test('links come only from actions that make something, and clear empties them', async ($, on) => {
-    on('ui.open', () => ({ value: { isPlaced: true } }))
+  test('links come only from actions that make something, and l clears them', async ($, on) => {
+    engine(on)
     on('tool.call', { tool: 'Bash' }, (_$, e) => {
       const url = e.command.startsWith('gh') ? 'https://github.com/o/repo/pull/12' : 'https://github.com/o/fixture/pull/99'
       return { result: { stdout: url + '\n', stderr: '', interrupted: false }, text: url + '\n' }
     })
-    // A command that only prints a URL is not pinned
-    await $.tool.call({ tool: 'Bash', command: 'cat tests/fixtures.ts' })
-    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    await $.tool.call({ tool: 'Bash', command: 'cat tests/fixtures.ts', tool_use_id: 'b1' } as never)
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill', tool_use_id: 'b2' } as never)
     for (const surface of SURFACES) {
-      const ui = await $.ui.mount({ ...PANE, surface })
-      expect(await texts(ui)).toContain('LINKS · created')
+      const ui = await $.ui.mount({ ...pane(64), surface })
+      expect(await texts(ui)).toContain('links 1')
       const found = await ui.findAll({ type: 'Link' })
       expect(found.map(l => l.props.label)).toEqual(['repo PR #12'])
       await ui.unmount()
     }
-    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const ui = await $.ui.mount({ ...pane(64), surface: 'terminal' })
     await ui.press({ key: 'clear-links' })
     expect(await ui.find({ type: 'Link' })).toBeUndefined()
   })

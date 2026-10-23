@@ -56,6 +56,7 @@ import {
   stepLoop,
 } from './core'
 import type { Config, Panel } from './core'
+import { boardLine, boardPanel, boardRows, captureLinks, clearBoard, isBoardEmpty, readBoard, registerPinboard, startPinboard } from './pinboard'
 
 const PANE = 'flightdeck'
 const TITLE = 'Flightdeck'
@@ -216,6 +217,7 @@ export const register: Register = (on, options) => {
   const C = PALETTES[cfg.palette]
   // tool.check carries no loop id; the tool.call around it does, keyed by the call's id.
   const callLoop = new Map<string, string | null>()
+  registerPinboard(on)
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -224,6 +226,7 @@ export const register: Register = (on, options) => {
       argumentHint: '[open|close|status|reset|layout auto|compact|wide|mini]',
     })
     await migrate($)
+    await startPinboard($)
     // A reload keeps the pane up but starts the module over: re-read whether it is open
     const isUp = (await $.ui.panes().catch(() => [])).some(p => p.id === PANE)
     await update($, paneOpen, () => isUp)
@@ -260,6 +263,7 @@ export const register: Register = (on, options) => {
   on('session.end', async ($, e, next) => {
     if (e.reason === 'clear') {
       await resetAll($)
+      await clearBoard($)
       await refreshStatus($, cfg)
     }
     return next(e)
@@ -291,7 +295,7 @@ export const register: Register = (on, options) => {
     }
     const opened = await openPane($)
     if (!opened.isPlaced) return { text: `Flightdeck is not shown yet: ${opened.reason}` }
-    return { text: 'Flightdeck opened. Focus it with ctrl+x tab; 1-6 expand cards, f/s/o open the gate rows.' }
+    return { text: 'Flightdeck opened. Focus it with ctrl+x tab; 1-6 expand cards, f/s/o open the gate rows, l clears the pinboard links.' }
   })
 
   on('classic.UserPromptSubmit', async ($, e, next) => {
@@ -402,6 +406,7 @@ export const register: Register = (on, options) => {
   on('tool.call', async ($, e, next) => {
     callLoop.set(e.tool_use_id, e.agentId ?? null)
     const ran = await next(e).finally(() => callLoop.delete(e.tool_use_id))
+    await captureLinks($, e, ran)
     const didRun = ran.deny === undefined
     // Settle this call's pending ask, if it had one; skip the write (and the redraw) otherwise.
     const g0 = await getGate($)
@@ -544,7 +549,7 @@ export const register: Register = (on, options) => {
     const els = $.ui.resolve(e)
     const { Box, Text, Button } = els
     const hasClient = 'Client' in els
-    const [m, u, a, g, cards, lp, lines, t, r, v, now] = await Promise.all([
+    const [m, u, a, g, cards, lp, lines, t, r, v, now, pb] = await Promise.all([
       getMain($),
       getUsage($),
       getArchitect($),
@@ -556,6 +561,7 @@ export const register: Register = (on, options) => {
       read($, receipt),
       getView($),
       $.clock.now(),
+      readBoard($),
     ])
     const W = Math.max(40, e.props.bodyColumns)
     const layout = v.layout ?? cfg.layout
@@ -575,6 +581,7 @@ export const register: Register = (on, options) => {
       agents: cards.length === 0,
       loops: lp.length === 0,
       receipt: !m.isRunning && !r,
+      board: isBoardEmpty(pb),
       log: false,
     }
     const panels = cfg.panels.filter(p => !isEmpty[p])
@@ -926,7 +933,7 @@ export const register: Register = (on, options) => {
     }
 
     // ---- log: whatever rows the other panels leave, 4 to 8
-    const used = 2 + 5 + (showArchitect ? 6 : 0) + 6 + (v.gateOpen ? 5 : 0) + (cards.length > cfg.maxCards ? 3 + Math.min(6, cards.length) : 8) + (expandedCard ? 8 : 0) + (lp.length ? 1 : 0) + 3
+    const used = 2 + 5 + (showArchitect ? 6 : 0) + 6 + (v.gateOpen ? 5 : 0) + (cards.length > cfg.maxCards ? 3 + Math.min(6, cards.length) : 8) + (expandedCard ? 8 : 0) + (lp.length ? 1 : 0) + 3 + (panels.includes('board') ? boardRows(pb) : 0)
     const bodyRows = e.props.scroll?.bodyRows ?? e.viewport?.rows ?? 40
     const nLog = logRows(bodyRows, used)
     const shownLines = (viewed ? lines.filter(l => l.agentId === viewed) : lines).slice(-nLog)
@@ -967,7 +974,9 @@ export const register: Register = (on, options) => {
                 ? loopsPanel(w)
                 : p === 'receipt'
                   ? receiptPanel(w)
-                  : logPanel(w)
+                  : p === 'board'
+                    ? boardPanel($, els, C, pb, w)
+                    : logPanel(w)
 
     // Panels with the flow between them; the agents panel draws its own rails.
     const column = (ps: Panel[], w: number) => (
@@ -975,7 +984,7 @@ export const register: Register = (on, options) => {
         {ps.map((p, i) => {
           const prev = ps[i - 1]
           const link =
-            i === 0 || p === 'agents' || prev === 'agents' || p === 'log' || p === 'loops' || prev === 'loops'
+            i === 0 || p === 'agents' || prev === 'agents' || p === 'board' || p === 'log' || p === 'loops' || prev === 'loops'
               ? null
               : rail(`link-${p}`, p === 'architect' ? advising : m.isRunning, p === 'architect' ? C.arch : C.main, w)
           return (
@@ -1069,6 +1078,11 @@ export const register: Register = (on, options) => {
             <Text color={C.faint} wrap="truncate">{`+${cards.length - live.length} more agents · /flightdeck layout compact for all`}</Text>
           ) : null}
           {lp.length > 0 ? <Text dimColor>{`other loops ${lp.length} · ${lp.filter(l => isLoopActive(l, now)).length} active`}</Text> : null}
+          {cfg.panels.includes('board') && !isBoardEmpty(pb) ? (
+            <Text color={C.amber} wrap="truncate">
+              {boardLine(pb)}
+            </Text>
+          ) : null}
           {!m.isRunning && r ? (
             <Text dimColor wrap="truncate">
               {`last turn ${fmtDuration(r.durationMs)} · ${plural(r.agents, 'agent')} · ${plural(r.edits, 'edit')} · ${plural(r.errors, 'error')}${r.costDelta !== null ? ` · +${fmtUsd(r.costDelta)}` : ''}`}
@@ -1084,6 +1098,7 @@ export const register: Register = (on, options) => {
         { label: 'agents', color: C.agent },
         { label: cfg.gateLabel.toLowerCase(), color: C.gate },
         ...(showArchitect ? [{ label: cfg.architectLabel.toLowerCase(), color: C.arch }] : []),
+        ...(panels.includes('board') ? [{ label: 'pinboard', color: C.amber }] : []),
       ],
       W,
     )
@@ -1094,6 +1109,7 @@ export const register: Register = (on, options) => {
           {column(panels.filter(p => p === 'main' || p === 'architect' || p === 'gate'), colW)}
           {column(panels.filter(p => p === 'agents' || p === 'loops' || p === 'receipt'), colW)}
         </Box>
+        {panels.includes('board') ? boardPanel($, els, C, pb, W) : null}
         {panels.includes('log') ? logPanel(W) : null}
       </Box>
     ) : (

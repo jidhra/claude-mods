@@ -50,8 +50,6 @@ const cleanViewAtom = atom({ plugin: 'clean-view', key: 'cleanViewEnabled' } as 
 
 /** Each mod with a pane publishes whether it is open; the engine lists a plugin's panes only to that plugin. */
 const flightdeckOpenAtom = atom({ plugin: 'flightdeck', key: 'paneOpen' } as const, false)
-const pinboardOpenAtom = atom({ plugin: 'pinboard', key: 'paneOpen' } as const, false)
-const bufferPaneOpenAtom = atom({ plugin: 'buffer-pane', key: 'paneOpen' } as const, false)
 const usagePaneOpenAtom = atom({ plugin: 'usage-pane', key: 'paneOpen' } as const, false)
 
 type PaneCommand = { command: string; args: string }
@@ -59,19 +57,15 @@ type PaneCommand = { command: string; args: string }
 /** The mods that have a pane: where Show reads whether it is open, and the commands that show and hide it. */
 export const PANES: Readonly<Record<string, { show: PaneCommand; hide: PaneCommand }>> = {
   flightdeck: { show: { command: 'flightdeck', args: 'open' }, hide: { command: 'flightdeck', args: 'close' } },
-  pinboard: { show: { command: 'pinboard', args: '' }, hide: { command: 'pinboard', args: 'close' } },
-  'buffer-pane': { show: { command: 'buffer-pane', args: 'open' }, hide: { command: 'buffer-pane', args: 'close' } },
   'usage-pane': { show: { command: 'usage-pane', args: 'open' }, hide: { command: 'usage-pane', args: 'close' } },
 }
 
-/** The panes opened at session start, left to right as their dock tabs read. */
-export const LAUNCH_ORDER = ['flightdeck', 'pinboard', 'buffer-pane', 'usage-pane'] as const
+/** The panes opened at session start, left to right as their dock tabs read. Usage opens only when asked. */
+export const LAUNCH_ORDER = ['flightdeck'] as const
 
 async function readPaneOpen($: Engine): Promise<Record<string, boolean>> {
   return {
     flightdeck: await read($, flightdeckOpenAtom),
-    pinboard: await read($, pinboardOpenAtom),
-    'buffer-pane': await read($, bufferPaneOpenAtom),
     'usage-pane': await read($, usagePaneOpenAtom),
   }
 }
@@ -118,9 +112,7 @@ const SELF_ID = 'mod-tools@claude-mods'
 /** Short captions for the mods this panel knows; any other mod shows its name alone. */
 const CAPTIONS: Readonly<Record<string, string>> = {
   'clean-view': 'simple checklist',
-  flightdeck: 'agent dashboard',
-  'buffer-pane': 'text snippets pane',
-  pinboard: 'decisions, tasks & links pane',
+  flightdeck: 'agent dashboard & pinboard',
   'usage-pane': 'plan limits & session usage pane',
   'secret-redactor': 'hides secrets & PII',
 }

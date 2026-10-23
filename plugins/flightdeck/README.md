@@ -65,6 +65,7 @@ https://github.com/user-attachments/assets/9ad0fcc3-c81c-427a-a743-f7b6c49f5885
 | **agents** | cards side by side while they fit: the task, type, live context and output tokens, steps, a running clock, `max_tokens` in red. Beyond that, swimlanes on one time axis | `agent.spawn`, `turn.step`, `tool.call`, `turn.complete` |
 | **loops** | model loops that match no card: workflow agents, compactions, memory forks | `turn.step` ids no card claims |
 | **receipt** | the running turn, or the last one: duration, agents, edits, errors, cost added | `turn.start`, `turn.complete` |
+| **board** | the Pinboard (this copy's addition, from [sirkitree/pinboard](https://github.com/sirkitree/pinboard)): open todos with the one in progress marked ▶, finished ones folded into "✓ n done", decisions waiting on you, and links Claude created (PRs, issues, published pages). It sits just above the log | the `mcp__flightdeck__pinboard` tool, and `gh … create` / `git push` / creating MCP calls for links |
 | **log** | prompts, spawns, completions, consults, edits, errors and denials; filtered to one agent while you view its transcript | all of the above |
 
 Connectors animate only while work flows: a turn is running, an agent is running, or a consult is open. Panels with nothing to show take no room, so a session without subagents shows just the main box and the log.
@@ -84,8 +85,11 @@ Focus the pane with `ctrl+x tab`, then:
 | --- | --- |
 | `1`, `2`, … | expand an agent card or lane: its full task, last 3 tool calls, start of its answer |
 | `f` `s` `o` | open the gate's file / shell / other drill-down: the last 5 checks and their verdicts |
+| `l` | clear the Pinboard's links |
 
-`/clear` resets the pane along with the conversation.
+`/clear` resets the pane, Pinboard included, along with the conversation.
+
+The Pinboard's guide and the current board ride at the end of the system prompt, so Claude keeps its task list there instead of in replies. A reply that ends on a question with no open decision sends Claude back once to pin it.
 
 ## Where it runs
 
@@ -128,7 +132,7 @@ In `/config`, or under `pluginConfigs["flightdeck"].options` in `settings.json`:
 | `matchDescriptions` | `false` | also match agent descriptions, not just type names |
 | `architectLabel` | `ARCHITECT` | the architect's name in the pane |
 | `gateLabel` | `GATE` | the permission panel's name |
-| `panels` | `main,architect,gate,agents,loops,receipt,log` | which panels show, in order |
+| `panels` | `main,architect,gate,agents,loops,receipt,board,log` | which panels show, in order |
 | `layout` | `auto` | `mini`, `compact`, `wide`, or `auto` (mini inline, wide from 110 columns docked) |
 | `maxCards` | `3` | cards side by side before swimlanes (1–6); fewer if the pane is too narrow |
 | `motion` | `while-active` | `off` keeps connectors still |
@@ -184,4 +188,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Changes are listed in [CHANGELOG.md](CHA
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The Pinboard panel (`hooks/pinboard.tsx`) is ported from [sirkitree/pinboard](https://github.com/sirkitree/pinboard), MIT, © 2026 Jerad Bitner: [LICENSE-pinboard](LICENSE-pinboard).

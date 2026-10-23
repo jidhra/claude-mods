@@ -90,6 +90,15 @@ export type View = { expanded: string | null; gateOpen: Bucket | null; layout: L
 
 export type Roster = { architectTypes: string[] }
 
+/** A Pinboard todo: one action, done or not, at most one in progress. */
+export type Todo = { id: string; text: string; isDone: boolean; isActive?: boolean }
+
+/** A Pinboard question that waits on the user. */
+export type Decision = { id: string; text: string }
+
+/** A link Claude made (a PR, an issue, a published page). */
+export type Pin = { href: string; label: string }
+
 declare module 'claude-code' {
   interface PluginState {
     'flightdeck': {
@@ -107,6 +116,10 @@ declare module 'claude-code' {
       roster: Roster
       /** Whether the pane is open; Mod Tools reads it for its Show column. */
       paneOpen: boolean
+      /** Pinboard: the session's todos, open decisions and created links. */
+      todos: Todo[]
+      decisions: Decision[]
+      links: Pin[]
     }
   }
 }

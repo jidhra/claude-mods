@@ -1,0 +1,10 @@
+{
+  "name": "plan-gate",
+  "displayName": "Plan Gate",
+  "version": "0.1.0",
+  "description": "Stops Claude finalizing a plan until every subagent it started has finished and its report has reached the session",
+  "author": { "name": "jidhra" },
+  "license": "MIT",
+  "keywords": ["claude-code-mod", "plan-mode", "subagents"],
+  "types": "./types/index.d.ts"
+}

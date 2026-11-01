@@ -38,6 +38,11 @@
       "name": "kindex",
       "source": "./plugins/kindex",
       "description": "A local knowledge graph that Claude Code and Codex share as memory. Copy of wandercom/kindex by Wander"
+    },
+    {
+      "name": "plan-gate",
+      "source": "./plugins/plan-gate",
+      "description": "Stops Claude finalizing a plan until every subagent it started has finished and its report has reached the session"
     }
   ]
 }

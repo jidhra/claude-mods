@@ -16,6 +16,7 @@ claude plugin install <mod>@claude-mods --scope user
 | Mod Tools | `plugins/mod-tools` | mine |
 | Clean View | `plugins/clean-view` | mine |
 | Usage | `plugins/usage-pane` | mine |
+| Plan Gate | `plugins/plan-gate` | mine |
 | Flightdeck | `plugins/flightdeck` | copy of [scasella/claude-flightdeck](https://github.com/scasella/claude-flightdeck) (MIT), with [sirkitree/pinboard](https://github.com/sirkitree/pinboard) (MIT) folded in as its Pinboard panel |
 | Secret Redactor | `plugins/secret-redactor` | copy of `plugins/secret-redactor` from [ray-amjad/awesome-claude-code-function-hooks](https://github.com/ray-amjad/awesome-claude-code-function-hooks) (MIT) |
 

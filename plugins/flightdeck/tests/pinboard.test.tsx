@@ -1,7 +1,7 @@
 import type { On } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 
-import { applyUpdate, asksUser, boardLine, describeBoard, GUIDE, TOOL, urlPins } from '../hooks/pinboard'
+import { applyUpdate, asksUser, boardLine, boardStatus, describeBoard, GUIDE, TOOL, urlPins } from '../hooks/pinboard'
 
 const SURFACES = ['terminal', 'desktop'] as const
 
@@ -77,6 +77,48 @@ describe('board', () => {
       { href: 'https://github.com/o/hivemind/pull/338', label: 'hivemind PR #338' },
       { href: 'https://mail.google.com/mail/#drafts/abc', label: 'mail.google.com/mail/#drafts/abc' },
     ])
+  })
+})
+
+describe('status line', () => {
+  test('decisions lead, then the todo in progress with the done count; nothing open is null', () => {
+    expect(boardStatus({ todos: [], decisions: [] })).toBeNull()
+    let b = applyUpdate({ todos: [], decisions: [] }, { add_todos: ['Write it', 'Test it', 'Ship it', 'Tag it'], done_todos: [] })
+    b = applyUpdate(b, { done_todos: ['t1'], start_todo: 't2' })
+    expect(boardStatus(b)).toBe('▸ Test it  ✓ 1/4')
+    b = applyUpdate(b, { open_decisions: ['Which tag?'] })
+    expect(boardStatus(b)).toBe('❓ 1 decision waiting · Which tag? · ▸ Test it  ✓ 1/4')
+    b = applyUpdate(b, { open_decisions: ['Push now?'] })
+    expect(boardStatus(b)).toBe('❓ 2 decisions waiting · oldest: Which tag? · ▸ Test it  ✓ 1/4')
+    const allDone = applyUpdate({ todos: [], decisions: [] }, { add_todos: ['a'] })
+    expect(boardStatus(applyUpdate(allDone, { done_todos: ['t1'] }))).toBeNull()
+    expect(boardStatus(allDone)).toBe('✓ 0/1')
+  })
+
+  const watch = (on: On) => {
+    const shown: (string | undefined)[] = []
+    mock.clock(on)
+    on('ui.status', (_$, e) => {
+      shown.push(e.text)
+      return { value: undefined }
+    })
+    return shown
+  }
+
+  test('with pinboardStatus on and statusLine off, the board alone drives the status', { options: { pinboardStatus: true, statusLine: false } }, async ($, on) => {
+    const shown = watch(on)
+    await $.tool.call({ tool: TOOL, add_todos: ['Write it', 'Test it'], start_todo: 't1' })
+    expect(shown.at(-1)).toBe('▸ Write it  ✓ 0/2')
+    await $.tool.call({ tool: TOOL, open_decisions: ['Ship it?'] })
+    expect(shown.at(-1)).toBe('❓ 1 decision waiting · Ship it? · ▸ Write it  ✓ 0/2')
+    await $.tool.call({ tool: TOOL, done_todos: ['t1', 't2'], decide: [{ id: 'd1', answer: 'yes' }] })
+    expect(shown.at(-1)).toBeUndefined()
+  })
+
+  test('off by default: the board never reaches the status line', { options: { statusLine: false } }, async ($, on) => {
+    const shown = watch(on)
+    await $.tool.call({ tool: TOOL, add_todos: ['a'], start_todo: 't1', open_decisions: ['b?'] })
+    expect(shown.every(t => t === undefined)).toBe(true)
   })
 })
 

@@ -1,6 +1,6 @@
 {
   "name": "flightdeck",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Flightdeck: a live agent dashboard for Claude Code. Main model vitals, an on-call architect, every permission check, subagent cards and swimlanes, a turn receipt, a Pinboard of todos, decisions and links, and a session log, all from real session events",
   "author": {
     "name": "Stephen Casella",
@@ -106,6 +106,12 @@
       "description": "Show context, agents, consults and denials in the status line",
       "type": "boolean",
       "default": true
+    },
+    "pinboardStatus": {
+      "title": "Pinboard status line",
+      "description": "Show open Pinboard decisions and the todo in progress in the status line (shares Flightdeck's one entry with the status line above)",
+      "type": "boolean",
+      "default": false
     }
   }
 }

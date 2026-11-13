@@ -140,6 +140,7 @@ In `/config`, or under `pluginConfigs["flightdeck"].options` in `settings.json`:
 | `palette` | `theme` | `pastel` uses fixed colours tuned for dark terminals |
 | `openOnStart` | `true` | ask to open the pane when a session starts |
 | `statusLine` | `true` | context, running agents, consults and denials in the status line |
+| `pinboardStatus` | `false` | open Pinboard decisions and the todo in progress (`❓ 1 decision waiting · … · ▸ todo  ✓ 2/4`) in the status line, ahead of the `statusLine` part when both are on |
 
 ## Troubleshooting
 

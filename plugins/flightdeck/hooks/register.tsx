@@ -56,7 +56,7 @@ import {
   stepLoop,
 } from './core'
 import type { Config, Panel } from './core'
-import { boardLine, boardPanel, boardRows, captureLinks, clearBoard, isBoardEmpty, readBoard, registerPinboard, startPinboard } from './pinboard'
+import { boardLine, boardPanel, boardStatus, boardRows, captureLinks, clearBoard, isBoardEmpty, readBoard, registerPinboard, startPinboard, TOOL } from './pinboard'
 
 const PANE = 'flightdeck'
 const TITLE = 'Flightdeck'
@@ -131,7 +131,10 @@ async function say($: EngineInterface, who: string, text: string, kind: LogLine[
 }
 
 async function refreshStatus($: EngineInterface, cfg: Config) {
-  if (!cfg.statusLine) return $.ui.status(undefined)
+  if (!cfg.statusLine && !cfg.pinboardStatus) return $.ui.status(undefined)
+  // One status entry per plugin, so the Pinboard's part leads and Flightdeck's follows
+  const board = cfg.pinboardStatus ? boardStatus(await readBoard($)) : null
+  if (!cfg.statusLine) return $.ui.status(board ?? undefined)
   const [u, a, g, cards] = await Promise.all([getUsage($), getArchitect($), getGate($), getCards($)])
   const running = cards.filter(c => c.status === 'running').length
   const s = gateSummary(g)
@@ -143,7 +146,8 @@ async function refreshStatus($: EngineInterface, cfg: Config) {
   ]
   // Only fields with something to say; with none, no status entry at all.
   const shown = parts.filter(Boolean)
-  $.ui.status(shown.length > 0 ? shown.join(' · ') : undefined)
+  const line = [board, shown.length > 0 ? shown.join(' · ') : null].filter(Boolean).join(' │ ')
+  $.ui.status(line || undefined)
 }
 
 async function whoIs($: EngineInterface, agentId: string | undefined) {
@@ -217,6 +221,12 @@ export const register: Register = (on, options) => {
   const C = PALETTES[cfg.palette]
   // tool.check carries no loop id; the tool.call around it does, keyed by the call's id.
   const callLoop = new Map<string, string | null>()
+  // Registered first so it sits above the Pinboard's own tool hook: let it answer, then refresh the status
+  on('tool.call', { tool: TOOL }, async ($, e, next) => {
+    const ran = await next(e)
+    if (cfg.pinboardStatus) await refreshStatus($, cfg)
+    return ran
+  })
   registerPinboard(on)
 
   on('session.start', async ($, e, next) => {

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+
+- New `pinboardStatus` option (off by default): the status line shows open Pinboard decisions (`❓ 1 decision waiting · …`) and the todo in progress with the done count (`▸ … ✓ 2/4`). It shares Flightdeck's one status entry, ahead of the `statusLine` part when both are on, and works with `statusLine` off. Cleared when the board has nothing open.
+
 ## 0.3.2
 
 - A background architect's advice is read from its `SubagentHandback` tool call, where the report actually arrives, with the hand-back text as a fallback. Bold markers no longer leak into the advice line.

@@ -5,7 +5,7 @@ import { atom, read, update } from 'claude-code'
 import type { ElementTable, EngineInterface, On, RenderChildren } from 'claude-code'
 
 import type { Decision, Pin, Todo } from '../types'
-import { gauge } from './core'
+import { gauge, shorten } from './core'
 import type { Colors } from './core'
 
 /** The tool as the model sees it: the engine prefixes a plugin's tools with `mcp__<plugin>__`. */
@@ -145,6 +145,25 @@ export function boardLine(b: Pinned): string {
     `${b.decisions.length} decision${b.decisions.length === 1 ? '' : 's'}`,
     ...(active ? [`▶ ${active.text}`] : []),
   ].join(' · ')
+}
+
+/**
+ * The status-line form: open decisions first (Claude is waiting on the person), then the todo
+ * in progress with the done count. Null when there is nothing to say.
+ */
+export function boardStatus(b: Board): string | null {
+  const parts: string[] = []
+  const n = b.decisions.length
+  if (n > 0) {
+    const first = shorten(b.decisions[0]?.text ?? '', 60)
+    parts.push(n === 1 ? `❓ 1 decision waiting · ${first}` : `❓ ${n} decisions waiting · oldest: ${first}`)
+  }
+  const done = b.todos.filter(t => t.isDone).length
+  const active = b.todos.find(t => t.isActive && !t.isDone)
+  const count = b.todos.length > 0 && done < b.todos.length ? `✓ ${done}/${b.todos.length}` : null
+  if (active) parts.push(`▸ ${shorten(active.text, 50)}${count ? `  ${count}` : ''}`)
+  else if (count) parts.push(count)
+  return parts.length > 0 ? parts.join(' · ') : null
 }
 
 export function boardPanel($: EngineInterface, els: ElementTable, C: Colors, b: Pinned, w: number) {

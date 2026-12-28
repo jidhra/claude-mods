@@ -232,6 +232,18 @@ def _walk_files(root: Path, exclude: list[str],
     return files
 
 
+def _root_excluded(path: Path, root: Path, patterns: list[str] | None) -> bool:
+    """Whether ``path``, taken relative to ``root`` with '/' separators,
+    matches one of ``patterns``."""
+    if not patterns:
+        return False
+    try:
+        rel = path.relative_to(root).as_posix()
+    except ValueError:
+        return False
+    return any(fnmatch(rel, pat) for pat in patterns)
+
+
 def _get_file_list(directory: Path, repo_root: Path | None,
                    exclude: list[str],
                    extensions: set[str] | None = None) -> list[Path]:
@@ -280,7 +292,7 @@ def _run_ctags_once(files: list[Path], repo_root: Path) -> tuple[list[dict], boo
     if not files:
         return [], False
     # Write file list to a temp file to avoid arg length limits
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", delete=False) as f:
         for path in files:
             f.write(str(path) + "\n")
         listfile = f.name
@@ -422,7 +434,7 @@ def _unity_guid(path: Path) -> str:
     try:
         if not meta.is_file():
             return ""
-        match = _UNITY_GUID_RE.search(meta.read_text(errors="replace")[:2048])
+        match = _UNITY_GUID_RE.search(meta.read_text(errors="replace", encoding="utf-8")[:2048])
     except OSError:
         return ""
     return match.group(1).lower() if match else ""
@@ -566,7 +578,7 @@ def _build_cscope_db(files: list[Path], repo_root: Path) -> Path | None:
 
     tmpdir = Path(tempfile.mkdtemp(prefix="kindex-cscope-"))
     namefile = tmpdir / "cscope.files"
-    namefile.write_text("\n".join(str(f) for f in c_files) + "\n")
+    namefile.write_text("\n".join(str(f) for f in c_files) + "\n", encoding="utf-8")
 
     try:
         r = subprocess.run(
@@ -992,6 +1004,9 @@ def _reconcile_code_nodes(
         if not isinstance(extra, dict) or extra.get("repo_root") != str(root):
             continue
         relative = Path(str(extra.get("relative_path") or ""))
+        from ..project_store import is_transient_workspace
+        if is_transient_workspace(root / relative):
+            continue  # exclusion is not deletion; preserve prior indexed work
         if str(scope) not in ("", ".") and not relative.is_relative_to(scope):
             continue
         if row["id"] in seen:
@@ -1061,6 +1076,7 @@ def ingest_code(
     exclude: list[str] | None = None,
     unity: bool = False,
     extra_extensions: dict[str, str] | None = None,
+    extra_exclude: list[str] | None = None,
 ) -> IngestResult:
     """Ingest code structure from a directory into the knowledge graph.
 
@@ -1071,7 +1087,18 @@ def ingest_code(
     unity opts in to Unity serialized assets (.unity/.prefab/.asset/...)
     with .meta GUID attachment; extra_extensions maps additional
     extensions to language labels (".shader" -> "Unity Shader").
+
+    exclude replaces the built-in _DEFAULT_EXCLUDES and matches paths
+    relative to ``directory``. extra_exclude (code_ingest.exclude in
+    .kin/config) adds to whatever set applies and matches paths relative
+    to the repository root, so a pattern names the same files whichever
+    directory is ingested. A file either one drops is not listed, so its
+    nodes are retired by the reconcile pass like a deleted file's.
     """
+    from ..project_store import content_indexing_refusal, is_transient_workspace
+    reason = content_indexing_refusal(store.config, source_paths=(directory,))
+    if reason:
+        return IngestResult(errors=[reason])
     directory = Path(directory).resolve()
     if not directory.is_dir():
         return IngestResult(errors=[f"Not a directory: {directory}"])
@@ -1103,8 +1130,10 @@ def ingest_code(
 
     # Get file list
     # git ls-files still lists a file deleted but not staged; it is gone.
+    effective_root = repo_root or directory
     files = [f for f in _get_file_list(directory, repo_root, exclude_patterns, extensions)
-             if f.is_file()]
+             if f.is_file() and not is_transient_workspace(f)
+             and not _root_excluded(f, effective_root, extra_exclude)]
     if verbose:
         print(f"  Found {len(files)} source files in {directory}")
 
@@ -1121,7 +1150,6 @@ def ingest_code(
     # Run ctags on code files only — asset files added via unity/
     # extra_extensions have no ctags parser, and feeding them in would
     # make the per-file retry after a failed batch O(assets).
-    effective_root = repo_root or directory
     ctags_files = [f for f in files if f.suffix.lower() in _CODE_EXTENSIONS]
     tags = _run_ctags(ctags_files, effective_root) if ctags_files else []
     if verbose:
@@ -1661,13 +1689,12 @@ def _target_code_ingest(directory: str):
     The project-scoped Unity opt-in should follow the directory being
     ingested, not whatever project the caller's cwd resolves to. Reads
     only the target's git-tracked .kin/config (checked at the directory
-    itself, then at its git root) — no global config layering, so tests
+    itself, then at its git root) and the configs it ``inherits``, merged
+    as load_config merges them — no global config layering, so tests
     and cross-project ingests stay hermetic. Returns None when absent.
     """
     try:
-        import yaml
-
-        from ..config import CodeIngestConfig
+        from ..config import CodeIngestConfig, _load_kin_config_with_inheritance
 
         d = Path(directory).resolve()
         repo = _detect_repo(d)
@@ -1675,7 +1702,7 @@ def _target_code_ingest(directory: str):
         for root in dict.fromkeys(candidates):
             f = Path(root) / ".kin" / "config"
             if f.is_file():
-                data = yaml.safe_load(f.read_text()) or {}
+                data = _load_kin_config_with_inheritance(f)
                 section = data.get("code_ingest") if isinstance(data, dict) else None
                 if isinstance(section, dict):
                     return CodeIngestConfig(**section)
@@ -1690,7 +1717,9 @@ class CodeAdapter:
         description="Ingest code structure via ctags, cscope, and tree-sitter",
         options=[
             AdapterOption("directory", "Repository or directory to analyze", required=True),
-            AdapterOption("exclude", "Comma-separated exclude glob patterns"),
+            AdapterOption("exclude", "Comma-separated exclude glob patterns, relative "
+                                     "to the directory; replaces the built-in excludes "
+                                     "(.kin/config code_ingest.exclude adds to them)"),
             AdapterOption("unity", "Include Unity asset files (.unity/.prefab/.asset) "
                                    "and .meta GUIDs"),
         ],
@@ -1719,11 +1748,13 @@ class CodeAdapter:
         if unity is None:
             unity = bool(code_ingest and code_ingest.unity)
         extra_extensions = dict(code_ingest.include_extensions) if code_ingest else None
+        extra_exclude = list(code_ingest.exclude) if code_ingest else None
 
         return ingest_code(
             store, directory,
             limit=limit, verbose=verbose, exclude=exclude,
             unity=unity, extra_extensions=extra_extensions,
+            extra_exclude=extra_exclude,
         )
 
 

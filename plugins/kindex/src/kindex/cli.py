@@ -23,6 +23,8 @@ class _ArgumentParser(argparse.ArgumentParser):
         from .privacy import redact_text
         words = self.prog.split()
         command = words[1] if len(words) > 1 else (sys.argv[1] if len(sys.argv) > 1 else "")
+        if command == "context-evidence":
+            _manifest_refusal()
         if command in _HOOK_SURFACE_COMMANDS:
             # argparse exits 2, which a host reads as "block this action";
             # a malformed hook command is an error to show, not a veto.
@@ -470,10 +472,34 @@ def _print_candidate_human(candidate: dict) -> None:
 
 
 def cmd_candidate(args):
-    """Stage or review quarantined automatic-capture candidates."""
-    store = _store(args)
+    """Stage, replay or review quarantined automatic-capture candidates."""
     action = args.candidate_action
     candidate_id = getattr(args, "candidate_id", None)
+    if action == "replay" and getattr(args, "_candidate_repeated_option", False):
+        _replay_refusal()
+    replay_options = ("target_node_id", "evidence_node_id", "evidence_session_id", "evidence_id",
+                      "at", "replay_id", "expected_receipt_sha256")
+    review_options = ("review_token", "by", "method", "code", "valid_at", "invalid_at")
+    incompatible = review_options if action == "replay" else replay_options
+    if any(getattr(args, name, None) is not None for name in incompatible):
+        print("Shadow replay and candidate review options cannot be combined.", file=sys.stderr)
+        raise SystemExit(2)
+    if action == "replay":
+        from .evidence_manifest import _HOST_ERRORS
+        from .proposal_replay import replay_selected, replay_wire
+
+        try:
+            result = replay_wire(replay_selected(
+                _config(args), candidate_id=candidate_id, target_node_id=args.target_node_id,
+                evidence_node_ids=args.evidence_node_id, evaluation_time=args.at,
+                replay_id=args.replay_id, expected_receipt_sha256=args.expected_receipt_sha256,
+                evidence_session_id=args.evidence_session_id, evidence_ids=args.evidence_id,
+            ))
+        except _HOST_ERRORS:
+            _replay_refusal()
+        print(result)
+        return
+    store = _store(args)
     operation_instant = (
         operation_now() if action in ("accept", "reject", "prune") else None
     )
@@ -891,7 +917,7 @@ def cmd_learn(args):
             # Mark as processed
             meta["processed"] = True
             from .vault import serialize_frontmatter
-            f.write_text(serialize_frontmatter(meta, body))
+            f.write_text(serialize_frontmatter(meta, body), encoding="utf-8")
 
         print(f"\nProcessed inbox: {count} new node(s).")
     else:
@@ -1135,6 +1161,10 @@ def cmd_status(args):
 
     # Standard graph stats
     stats = store.stats()
+    from .session_provenance import session_deferrals
+    provenance_deferrals = session_deferrals(store)
+    if provenance_deferrals:
+        stats["session_provenance"] = provenance_deferrals
     from .store import SCHEMA_RECOVERY_PATH_META, SCHEMA_RECOVERY_REASON_META
     recovery_path = store.get_meta(SCHEMA_RECOVERY_PATH_META)
     recovery_reason = store.get_meta(SCHEMA_RECOVERY_REASON_META)
@@ -1189,6 +1219,10 @@ def cmd_status(args):
             print(f"Profile: {cfg.active_profile} (via {cfg.profile_source})")
         else:
             print("Profile: (none — legacy single-graph)")
+        if provenance_deferrals:
+            print(f"Session provenance: {len(provenance_deferrals)} deferred/excluded; "
+                  "kin status --json lists local attribution and reasons. "
+                  "Restore canonical evidence and rescan to retry deferred sessions.")
         print(f"Nodes:     {stats['semantic_nodes']} semantic")
         print(f"Edges:     {stats['edges']} semantic")
         print(f"Orphans:   {stats['orphans']}")
@@ -1616,6 +1650,16 @@ def cmd_doctor(args):
                 embedding_queue = embedding_queue_diagnosis(store)
                 oversized_queue = embedding_queue["oversized"]
 
+    # ── Embedding coverage and content freshness ──
+    # Diagnosis never reindexes, including under --fix. An old retained vector
+    # timestamp is not a fault when the current text/fingerprint is fully indexed.
+    from .embedding_health import embedding_doctor_findings, embedding_health_lines
+    from .vectors import embedding_status
+    embeddings = embedding_status(store)
+    embedding_issues, embedding_warnings = embedding_doctor_findings(embeddings)
+    issues.extend(embedding_issues)
+    warnings.extend(embedding_warnings)
+
     # ── Oversized nodes ──
     # A knowledge node past this size is not knowledge; it is ingested build
     # output or a runaway merge. They dominate embedding cost and poison
@@ -1763,12 +1807,16 @@ def cmd_doctor(args):
             "task_owner_scan": task_owner_scan,
             "task_owner_findings": task_owner_findings,
             "task_owner_repairs": task_owner_repairs,
+            "embeddings": embeddings,
             "embedding_queue": {
                 key: value for key, value in embedding_queue.items()
                 if key != "oversized"
             } | {"oversized_inputs": len(oversized_queue)},
         }, indent=2))
     else:
+        for line in embedding_health_lines(embeddings):
+            print(line)
+        print()
         if issues:
             print(f"{len(issues)} issue(s):")
             for i in issues:
@@ -2009,7 +2057,12 @@ def cmd_export(args):
         if output_path:
             path = Path(output_path)
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(output + "\n")
+            if path.name == "code-map.json" and path.parent.name == ".kin":
+                from .setup import git_repo_root, install_kin_text_attributes
+                root = git_repo_root(path.parent)
+                if root is not None and path.parent.resolve() == (root / ".kin").resolve():
+                    install_kin_text_attributes(root)
+            path.write_text(output + "\n", encoding="utf-8", newline="\n")
             print(f"Wrote {path}", file=sys.stderr)
         else:
             print(output)
@@ -2075,6 +2128,13 @@ def cmd_ingest(args):
     store = _store(args)
     cfg = _config(args)
     source = args.source
+    from .project_store import content_indexing_refusal
+    reason = content_indexing_refusal(cfg, source_paths=(
+        getattr(args, "directory", None), getattr(args, "repo_path", None)))
+    if reason:
+        print(reason, file=sys.stderr)
+        store.close()
+        raise SystemExit(2)
 
     config = IngestConfig(
         since=getattr(args, "since", None),
@@ -2111,6 +2171,12 @@ def cmd_ingest(args):
             sys.exit(1)
         print(f"\n{adapter.meta.name}: {result}")
 
+    from .session_provenance import session_deferrals
+    pending = session_deferrals(store)
+    if pending:
+        print(f"Session provenance: {len(pending)} deferred/excluded; "
+              "kin status --json lists attribution for recovery. "
+              "Restore canonical evidence and rescan to retry deferred sessions.")
     store.close()
 
 
@@ -2167,6 +2233,34 @@ def cmd_stale(args):
                   "(re-verification candidates). After confirming a claim "
                   "still holds, rebind with `kin stale --rebind <id>`.")
     store.close()
+
+
+# ── mask ──────────────────────────────────────────────────────────────
+
+def cmd_mask(args):
+    """Report (or with --apply, mask) known secret values already stored.
+
+    New writes are masked automatically once ``secret_mask`` is set in the
+    user config; this cleans rows written before. Output names keys and
+    locations, never values.
+    """
+    from .secret_mask import active
+    from .secret_scan import format_report, scan
+
+    store = _store(args)
+    try:
+        mask = active()
+        if mask is None:
+            print("Secret masking is off: add a secret_mask section (files: "
+                  "[~/.profile]) to ~/.config/kindex/kin.yaml.", file=sys.stderr)
+            sys.exit(1)
+        report = scan(store, mask, apply=args.apply)
+    finally:
+        store.close()
+    if args.json:
+        print(_dumps(report.model_dump(), indent=2))
+    else:
+        print(format_report(report))
 
 
 # ── git-hook ──────────────────────────────────────────────────────────
@@ -2429,9 +2523,10 @@ def cmd_compact_hook(args):
 
     existing = [n["title"] for n in store.all_nodes(limit=200)]
     try:
-        # The host allows this hook ten seconds; the request gets six, so it
-        # ends (and records its spend) before the host would kill it.
-        extraction = extract(text, existing, cfg, ledger, timeout=6.0)
+        # The request must end (and record its spend) before the caller kills
+        # this hook; kindex's own installer derives that kill timeout from
+        # llm.timeout plus margin, floor ten seconds. Keep llm.timeout modest.
+        extraction = extract(text, existing, cfg, ledger, timeout=cfg.llm.timeout)
     except Exception as exc:
         try:
             from .config import record_degraded
@@ -2548,7 +2643,12 @@ def _emit_compact_context(store, args, topic: str, *, force: bool = False) -> No
     if not (force or getattr(args, "emit_context", False)) or not topic:
         return
     from .retrieve import format_context_block, hybrid_search
-    results = hybrid_search(store, topic, top_k=5)
+    from .vectors import EmbeddingFingerprintMismatch
+    try:
+        results = hybrid_search(store, topic, top_k=5)
+    except EmbeddingFingerprintMismatch as exc:
+        print(f"Optional context unavailable: {exc}", file=sys.stderr)
+        return
     print(format_context_block(store, results, query=topic, level="executive"))
 
 
@@ -2562,6 +2662,29 @@ def cmd_prime(args):
     if os.environ.get("KINDEX_REVIEW_WORKER") == "1":
         return
     hook = (getattr(args, "output_for", "stdout") or "stdout") == "hook"
+    from .agent_adapters import hook_project_path, normalize_adapter
+    from .attention import parse_hook_payload
+    cursor_payload = None
+    cursor_project = None
+    if hook and normalize_adapter(getattr(args, "adapter", "claude")) == "cursor":
+        # Cursor runs user hooks in ~/.cursor: the session belongs to an explicit
+        # --project-path, else its native workspace, never the hook's cwd. One
+        # unambiguous root or no context.
+        cursor_payload = {} if sys.stdin.isatty() else parse_hook_payload(sys.stdin.read())
+        # Explicit paths were given relative to where the hook launched, so they
+        # are fixed before the process moves to the workspace.
+        for name in ("config", "data_dir", "project_path"):
+            if getattr(args, name, None):
+                setattr(args, name, os.path.abspath(os.path.expanduser(getattr(args, name))))
+        try:
+            cursor_project = hook_project_path(
+                {"workspace_roots": cursor_payload.get("workspace_roots")},
+                getattr(args, "project_path", None))
+        except ValueError:
+            print("{}")
+            return
+        args.project_path = cursor_project
+        os.chdir(cursor_project)
     store = _hook_graph(args) if hook else _store(args)
     cfg = _config(args)
 
@@ -2585,7 +2708,11 @@ def cmd_prime(args):
     conversation_id = getattr(args, "conversation_id", None)
     adapter = normalize_adapter(getattr(args, "adapter", "claude"))
     hook_payload = {}
-    if output_for == "hook" and not conversation_id and not sys.stdin.isatty():
+    if cursor_payload is not None:
+        hook_payload = cursor_payload
+        conversation_id = conversation_id or resolve_conversation_id(
+            None, hook_payload, fallback_to_cwd=False)
+    elif output_for == "hook" and not conversation_id and not sys.stdin.isatty():
         hook_payload = parse_hook_payload(sys.stdin.read())
         conversation_id = resolve_conversation_id(
             None,
@@ -2615,6 +2742,7 @@ def cmd_prime(args):
         config=cfg,
         conversation_id=conversation_id,
         adapter=scope_adapter(adapter),
+        project_path=cursor_project,
     )
 
     if output_for == "hook":
@@ -2628,13 +2756,14 @@ def cmd_prime(args):
             pass
         body = notice + block
         quiet = str(getattr(cfg.attention, "display", "full")).lower() == "quiet"
-        if adapter in {"codex", "antigravity"}:
+        if adapter in {"codex", "antigravity", "cursor"}:
             # JSON adapters ingest context through client hook envelopes, so
             # always render the adapter-specific envelope.
             rendered = _hook_context_output(
                 body,
                 adapter=adapter,
-                event=("PreInvocation" if adapter == "antigravity" else "SessionStart"),
+                event={"antigravity": "PreInvocation", "cursor": "sessionStart"}.get(
+                    adapter, "SessionStart"),
                 suppress=quiet,
             )
             if rendered:
@@ -2681,6 +2810,7 @@ def cmd_agent_prime_hook(args):
     adapter = normalize_adapter(getattr(args, "adapter", "plain"))
     client = normalize_adapter(getattr(args, "client", None) or adapter)
     payload = read_hook_payload()
+    args.hook_payload = payload
     if adapter == "antigravity" and payload.get("workspacePaths"):
         from .agent_adapters import hook_project_path
         args.project_path = hook_project_path(payload, getattr(args, "project_path", None))
@@ -2721,6 +2851,7 @@ def cmd_agent_prime_hook(args):
         config=cfg,
         conversation_id=conversation_id,
         adapter=scope_adapter(client),
+        project_path=getattr(args, "project_path", None),
     )
     store.set_meta(meta_key, datetime.datetime.now().isoformat(timespec="seconds"))
     rendered = _hook_context_output(
@@ -3240,6 +3371,10 @@ def cmd_index(args):
         print(f"Error: {e}", file=sys.stderr)
         store.close()
         sys.exit(1)
+    from .setup import install_kin_text_attributes
+    root = git_repo_root(output_dir)
+    if root is not None and output_dir.resolve() == root.resolve():
+        install_kin_text_attributes(root)
     print(f"Wrote {path}")
     print(f"  ({path.stat().st_size} bytes)")
 
@@ -3281,7 +3416,7 @@ def cmd_merge_kin(args):
     )
     if merged is None:
         sys.exit(1)
-    Path(args.ours).write_text(merged)
+    Path(args.ours).write_text(merged, encoding="utf-8", newline="\n")
     print(f"merge-kin: resolved {args.path}", file=sys.stderr)
 
 
@@ -3482,43 +3617,22 @@ def _profile_create(args):
         print("Error: --data-dir is required for profile create", file=sys.stderr)
         sys.exit(2)
 
-    from .config import _effective_global_paths
+    from .config import _global_write_path, _resolve_path
 
     # An explicit --config is the write target (mirrors `kin config set`);
     # otherwise fall through to the global kin.yaml discovery.
     explicit = getattr(args, "config", None)
     if explicit:
-        path = Path(explicit).expanduser().resolve()
+        path = _resolve_path(explicit)
         path.parent.mkdir(parents=True, exist_ok=True)
     else:
-        path = None
-        for p in _effective_global_paths():
-            from .config import _contained_resolve
-            p = _contained_resolve(p)
-            if p is not None and p.is_file():
-                path = p
-                break
+        path = _global_write_path()
         if path is None:
-            path = _effective_global_paths()[0]
-            from .config import _contained_resolve, _bound_root as _br
-            contained = _contained_resolve(path)
-            if contained is None:
-                # Symlink escaped the root — don't write through it.
-                if _br is not None:
-                    path = _br / "kin.yaml"
-                else:
-                    path = Path.home() / "kin.yaml"
-            else:
-                path = contained
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-            except (FileNotFoundError, OSError):
-                # Dangling symlink or broken parent — fall back to
-                # a path that doesn't go through the symlink.
-                path = Path.home() / "kin.yaml"
+            print("Error: the global config path escapes the bound root", file=sys.stderr)
+            sys.exit(1)
 
     # Round-trip the existing yaml: load, modify, dump — unknown keys survive.
-    data = (yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
+    data = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}) if path.exists() else {}
     profiles = data.get("profiles") or {}
     if name in profiles:
         print(f"Error: profile '{name}' already exists in {path}", file=sys.stderr)
@@ -3532,7 +3646,7 @@ def _profile_create(args):
         data["default_profile"] = name
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
+        path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False), encoding="utf-8")
     except (FileNotFoundError, OSError) as e:
         print(f"Error: cannot write config to {path}: {e}", file=sys.stderr)
         sys.exit(1)
@@ -3581,6 +3695,21 @@ def _profile_create(args):
 
 # ── embed ─────────────────────────────────────────────────────────────
 
+def cmd_recall_cues(args):
+    """Explicit offline administration; never calls an embedding/LLM provider."""
+    from .recall_cues import build_cues, cue_status
+
+    store = _store(args)
+    if args.recall_cues_action == "build":
+        result = build_cues(store, node_ids=args.node_ids, limit=args.limit)
+    else:
+        result = cue_status(store)
+    if args.json:
+        print(_dumps(result, indent=2))
+    else:
+        print("; ".join(f"{name}: {value}" for name, value in result.items()))
+
+
 def cmd_embed(args):
     """Index or reindex nodes for vector similarity search.
 
@@ -3588,6 +3717,16 @@ def cmd_embed(args):
     """
     store = _store(args)
     action = getattr(args, "embed_action", None) or "index"
+    if action in {"index", "enqueue", "drain", "reindex"}:
+        from .project_store import content_indexing_refusal
+        reason = content_indexing_refusal(store.config, source_paths=(
+            getattr(args, "kin", None), getattr(args, "target", None)))
+        if reason:
+            print(_dumps({"status": "refused", "reason": "transient_workspace",
+                          "message": reason}) if args.json else reason,
+                  file=sys.stderr)
+            store.close()
+            raise SystemExit(2)
 
     def _split_csv(value):
         if not value:
@@ -3656,11 +3795,11 @@ def cmd_embed(args):
                     store, verbose=getattr(args, "verbose", False), **_filters()
                 )
         else:
-            count = index_all_nodes(store, verbose=getattr(args, "verbose", False))
-            result = {"status": "ok", "embedded": count}
+            result = reindex_now(store, status="active", verbose=getattr(args, "verbose", False))
         if args.json:
             print(_dumps(result, indent=2))
         elif action == "status":
+            from .embedding_health import embedding_health_lines
             print(f"Provider: {result['provider']} / {result['model']}")
             print(f"Strategy: {result['strategy']} "
                   f"(contextual_supported={result['contextual_supported']})")
@@ -3674,6 +3813,8 @@ def cmd_embed(args):
                 print(f"  {group['count']} × {group['kind']}{code} — {group['message']}")
             print(f"Drain complete: {result.get('drain_complete', False)}")
             print(f"Coverage complete: {result.get('coverage_complete', False)}")
+            for line in embedding_health_lines(result):
+                print(line)
         elif action == "calibrate":
             if result.get("status") == "uncalibrated":
                 print(f"No calibration record for "
@@ -3703,8 +3844,14 @@ def cmd_embed(args):
             print(f"Enqueued {result['enqueued']} nodes "
                   f"({result['queue_pending']} pending).")
         elif action == "drain":
-            print(f"Embedded {result.get('embedded', 0)} queued nodes "
-                  f"({result.get('pending', 0)} pending).")
+            print(f"Embedding drain: {result['status']}; "
+                  f"{result.get('embedded', 0)} embedded, {result.get('skipped_fresh', 0)} fresh, "
+                  f"{result.get('failed', 0)} failed, {result.get('pending', 0)} pending.")
+            print(f"Provider attempts: {result.get('provider_attempts', 0)}; "
+                  f"groups reused: {result.get('groups_reused', 0)}; "
+                  f"groups checkpointed: {result.get('groups_checkpointed', 0)}.")
+            for error in result.get("errors", []):
+                print(f"  {error['kind']}: {error.get('message') or 'Embedding failed'}")
         elif action == "reindex":
             if result.get("enqueued") is not None:
                 print(f"Enqueued {result['enqueued']} nodes "
@@ -3714,9 +3861,14 @@ def cmd_embed(args):
                       f"({result.get('failed', 0)} failed).")
         else:
             print(f"Embedded {result['embedded']} nodes for vector search.")
+        if result.get("status") in {"failed", "persistence_error", "unavailable", "refused"}:
+            store.close()
+            raise SystemExit(1)
     except Exception as e:
         print(f"Vector indexing failed: {e}", file=sys.stderr)
         print("Install dependencies: pip install kindex[vectors]", file=sys.stderr)
+        store.close()
+        raise SystemExit(1) from None
 
     store.close()
 
@@ -3785,7 +3937,7 @@ def cmd_ask(args):
     try:
         team = None
         if getattr(args, "context_file", None):
-            team = Path(args.context_file).read_text().splitlines()
+            team = Path(args.context_file).read_text(encoding="utf-8").splitlines()
         # In a terminal the answer is shown sentence by sentence as it is written.
         stream = (lambda text: print(text, end="", flush=True)) if sys.stdout.isatty() else None
         result = answer_question(store, question, cfg, ledger, as_of=getattr(args, "as_of", None), team=team,
@@ -4115,7 +4267,7 @@ def cmd_import_graph(args):
     dry_run = getattr(args, "dry_run", False)
     try:
         filepath = Path(args.filepath)
-        text = filepath.read_text()
+        text = filepath.read_text(encoding="utf-8")
         if filepath.suffix == ".jsonl" or args.format == "jsonl":
             items = [json.loads(line) for line in text.split("\n") if line.strip()]
         else:
@@ -4214,13 +4366,18 @@ def cmd_cron(args):
                 print(f"  Cron interval: {repack.get('previous', '?')}s -> {interval}s (adaptive)")
             elif action == "disabled":
                 print(f"  Cron interval: disabled (no pending reminders)")
+        for step, error in sorted(results.get("errors", {}).items()):
+            print(f"  {step} failed: {error}")
 
 
 # ── dream ─────────────────────────────────────────────────────────────
 
 def cmd_digest(args):
-    """Digest ingested conversations: standing directives and long-conversation summaries."""
-    from .conversations import backfill_digests
+    """Digest ingested conversations: standing directives and long-conversation summaries.
+    With --claims, conversations digested before `conversations.claims` was on are given
+    turn-level claims in place of their facts (without digesting them again); claims the
+    digest pass just read are not read a second time."""
+    from .conversations import backfill_claims, backfill_digests, build_profiles, profiles_enabled
     from .vectors import drain_embedding_queue
 
     store = _store(args)
@@ -4230,6 +4387,11 @@ def cmd_digest(args):
             print("No LLM configured; nothing to digest.", file=sys.stderr)
             return
         n = backfill_digests(store, cfg, ledger)
+        if getattr(args, "claims", False):
+            k = backfill_claims(store, cfg, ledger)
+            if k and profiles_enabled(cfg):
+                build_profiles(store, cfg, ledger)
+            print(f"Gave {k} conversation(s) turn-level claims.")
         drain_embedding_queue(store, cfg, max_jobs=10**9, time_budget=10**9, report_coverage=False)
         print(f"Digested {n} conversation(s).")
     finally:
@@ -4627,7 +4789,9 @@ def _cmd_task(args, store):
         domains = detect_domain_from_path(store, cwd)
         topic = " ".join(domains) if domains else os.path.basename(cwd)
 
-        results = hybrid_search(store, topic, top_k=5)
+        # Nearby-task discovery is a local graph convenience, not semantic
+        # search; an unrelated vector identity must not make it fail.
+        results = hybrid_search(store, topic, top_k=5, use_vectors=False)
         seed_ids = [r["id"] for r in results]
 
         tasks = nearby_tasks(store, seed_ids, max_hops=2)
@@ -4953,7 +5117,7 @@ def cmd_mode(args):
             store.close()
             return
         try:
-            with open(fpath) as f:
+            with open(fpath, encoding="utf-8") as f:
                 artifact = json.load(f)
             mode_id = import_mode(store, artifact)
             print(f"Imported mode: {artifact.get('name', '?')} ({mode_id})")
@@ -4999,6 +5163,7 @@ def cmd_remind(args):
                 action_instructions=getattr(args, "action_instructions", "") or "",
                 action_mode=getattr(args, "action_mode", "auto") or "auto",
                 wake_client=getattr(args, "wake_client", "") or "",
+                notification_destination=getattr(args, "destination", "") or "",
                 wake_session_id=getattr(args, "wake_session_id", "") or "",
                 wake_cwd=getattr(args, "wake_cwd", "") or "",
                 wake_model=getattr(args, "wake_model", "") or "",
@@ -5355,9 +5520,12 @@ def cmd_supervisor_hook(args):
         return
     from .attention import read_hook_payload
     payload = read_hook_payload()
+    args.hook_payload = payload
     result = _supervisor_hook_result(args, payload, args.adapter)
     if args.json:
         print(json.dumps(result))
+    elif not result.get("ok") and _antigravity_repeat_invocation(args.adapter, payload):
+        return
     elif args.adapter == "cursor":
         event = str(payload.get("hook_event_name") or "")
         context = result.get("context", "")
@@ -5855,9 +6023,37 @@ def cmd_attention_hook(args):
 
 def cmd_sim(args):
     """Runtime controls for the Sim supervisory check-in."""
-    store = _store(args)
-    cfg = _config(args)
     action = getattr(args, "sim_action", "status")
+    conversation = getattr(args, "conversation_id", None)
+    explicit_store = getattr(args, "store_scope", False)
+    from .adaptive_sim import _scope
+    _scope(conversation)
+    if action in {"attention", "backoff", "clear-control"} and (bool(conversation) == bool(explicit_store)):
+        raise ValueError("exactly one of --store or --conversation-id is required")
+    if action == "ack" and (not conversation or explicit_store or not getattr(args, "review_id", None)):
+        raise ValueError("ack requires --conversation-id and --review-id")
+    cfg = _config(args)
+    if action in {"attention", "backoff"}:
+        duration = getattr(args, "duration_seconds", None)
+        if type(duration) is not int or not 1 <= duration <= cfg.sim.adaptive.max_override_seconds:
+            raise ValueError("invalid_duration_seconds")
+    store = _store(args)
+    if action in {"attention", "backoff", "clear-control", "ack", "control-status"}:
+        from . import adaptive_sim as adaptive
+        try:
+            if action in {"attention", "backoff"}:
+                result = adaptive.set_override(store, cfg, mode=action, duration_seconds=args.duration_seconds,
+                                               conversation_id=conversation)
+            elif action == "clear-control":
+                result = adaptive.clear_override(store, conversation_id=conversation)
+            elif action == "ack":
+                result = adaptive.acknowledge_advice(store, conversation_id=conversation, review_id=args.review_id)
+            else:
+                result = adaptive.control_status(store, cfg, conversation_id=conversation)
+            print(_dumps(result, indent=2))
+        finally:
+            store.close()
+        return
 
     from .sim import (
         call_sim,
@@ -5926,8 +6122,9 @@ def cmd_sim(args):
             from .budget import BudgetLedger
             ledger = BudgetLedger(cfg.ledger_path, cfg.budget)
         grounding = build_sim_grounding(store, text, cfg)
-        result, acct = call_sim(
-            cfg, ledger, text, "sim-check", client=None,
+        from .sim import controlled_sim_check
+        result, acct = controlled_sim_check(
+            store, cfg, ledger, text, conversation or "sim-check", client=None,
             guidance=get_sim_guidance(store),
             grounding=grounding,
             intent=_capture_intent(store),
@@ -6099,6 +6296,137 @@ def cmd_attention(args):
     store.close()
 
 
+def cmd_context_query(args):
+    """Prepare only from one explicitly selected read-only graph."""
+    from .query_context import (QueryContextRequest, open_query_store,
+                                prepare_query_context, resolve_client_scope)
+    from .sessions import normalize_project_path
+    store = None
+    try:
+        config = _config(args)
+        project = normalize_project_path(str(config._project_path or os.getcwd()))
+        descriptor = resolve_client_scope(explicit=args.client, configured=(
+            os.environ.get("KIN_CLIENT"), os.environ.get("KINDEX_CLIENT")))
+        request = QueryContextRequest(
+            query=args.query, project_path=project, client_scope=descriptor,
+            retrieval_max_bytes=args.source_bytes, top_k=args.top_k,
+            evaluation_time=args.at, include_handoff=args.include_handoff,
+            evidence_session_id=args.evidence_session_id,
+            handoff_selection=args.selection, evidence_ids=args.evidence_id,
+            handoff_max_bytes=args.handoff_bytes, action=args.action,
+        )
+        # Validate request before opening or searching any graph. The helper
+        # suppresses native stamping only while requiring the actual stamp.
+        store = open_query_store(config)
+        arguments = {key: getattr(request, key) for key in QueryContextRequest.model_fields}
+        print(_dumps(prepare_query_context(store, **arguments), ensure_ascii=True))
+    except sqlite3.Error:
+        print(_dumps({"error": "Query context is unavailable"}, ensure_ascii=True), file=sys.stderr)
+        raise SystemExit(2)
+    except ValueError as error:
+        print(_dumps({"error": safe_error(error)}, ensure_ascii=True), file=sys.stderr)
+        raise SystemExit(2)
+    finally:
+        if store is not None:
+            store.close()
+
+
+def _replay_refusal():
+    print(_dumps({"error": "Replay unavailable"}), file=sys.stderr)
+    raise SystemExit(2) from None
+
+
+class _CandidateOption(argparse.Action):
+    """Track singleton duplicates until the candidate action has been parsed."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            namespace._candidate_repeated_option = True
+        setattr(namespace, self.dest, values)
+
+
+def _manifest_refusal():
+    print(_dumps({"error": "Evidence manifest is unavailable"}), file=sys.stderr)
+    raise SystemExit(2)
+
+
+class _ManifestOption(argparse.Action):
+    """Reject ambiguous repeated selectors instead of using the last value."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            _manifest_refusal()
+        setattr(namespace, self.dest, values)
+
+
+def _manifest_bytes(value: str) -> int:
+    if not value.isascii() or not value.isdecimal():
+        _manifest_refusal()
+    return int(value)
+
+
+def cmd_context_evidence(args):
+    """Emit one exact selected-evidence manifest or a generic refusal."""
+    from .evidence_manifest import _HOST_ERRORS, _configured_manifest
+    from .query_context import resolve_client_scope
+
+    try:
+        descriptor = resolve_client_scope(explicit=args.client, configured=(
+            os.environ.get("KIN_CLIENT"), os.environ.get("KINDEX_CLIENT")))
+        config = _config(args)
+        result = _configured_manifest(
+            config, project_path=str(config._project_path or os.getcwd()), client_scope=descriptor,
+            evidence_session_id=args.evidence_session_id, evidence_ids=args.evidence_id,
+            manifest_max_bytes=args.manifest_bytes if args.manifest_bytes is not None else 4096)
+    except _HOST_ERRORS:
+        _manifest_refusal()
+    print(result)
+
+
+def cmd_evidence(args):
+    """Use only the graph selected by the existing CLI config adapter."""
+    from .evidence import (source_snapshot, retain_evidence, inspect_evidence,
+                           project_evidence, _selected_ref)
+    from .sessions import normalize_project_path
+    store = None
+    # Match native CLI session start/resume ownership, including subdirectories.
+    project = os.getcwd()
+    try:
+        store = _store(args)
+        action = args.evidence_command
+        if action == "snapshot":
+            result = source_snapshot(store, args.node, project_path=project)
+        elif action == "retain":
+            # The locator is selected locally; caller digests still detect races.
+            source_ref = _selected_ref(store, args.node, normalize_project_path(project))
+            result = retain_evidence(
+                store, session_id=args.session_id, project_path=project,
+                source_ref=source_ref,
+                expected_source_sha256=args.expected_source_sha256,
+                expected_metadata_sha256=args.expected_metadata_sha256,
+                start_byte=args.start_byte, end_byte=args.end_byte,
+                operation_id=args.operation_id, cue=args.cue, kind=args.kind,
+                action=args.action,
+            )
+        elif action == "inspect":
+            result = inspect_evidence(store, session_id=args.session_id, project_path=project)
+        else:
+            result = project_evidence(
+                store, session_id=args.session_id, project_path=project,
+                action=args.action, max_aux_bytes=args.max_aux_bytes,
+            )
+        print(_dumps(result, ensure_ascii=True))
+    except sqlite3.Error:
+        print(_dumps({"error": "Evidence is unavailable"}, ensure_ascii=True), file=sys.stderr)
+        raise SystemExit(2)
+    except (ValueError, KeyError, UnicodeError) as error:
+        print(_dumps({"error": str(error)}, ensure_ascii=True), file=sys.stderr)
+        raise SystemExit(2)
+    finally:
+        if store is not None:
+            store.close()
+
+
 def cmd_tag(args):
     """Session tag management — named work context handles."""
     store = _store(args)
@@ -6212,6 +6540,15 @@ def cmd_tag(args):
         if tokens is None:
             tokens = 1500
         try:
+            if getattr(args, "include_evidence", False):
+                # Validate the opt-in request before native resume changes state.
+                format_resume_context(
+                    store, tag_name, max_tokens=0, project_path=os.getcwd(),
+                    include_evidence=True,
+                    evidence_session_id=getattr(args, "evidence_session_id", None),
+                    evidence_max_bytes=getattr(args, "evidence_max_bytes", 4096),
+                    evidence_action=getattr(args, "evidence_action", ""),
+                )
             resume_tag(store, tag_name, project_path=os.getcwd())
             block = format_resume_context(
                 store,
@@ -6219,6 +6556,10 @@ def cmd_tag(args):
                 max_tokens=tokens,
                 evaluation_time=operation_now(),
                 project_path=os.getcwd(),
+                include_evidence=getattr(args, "include_evidence", False),
+                evidence_session_id=getattr(args, "evidence_session_id", None),
+                evidence_max_bytes=getattr(args, "evidence_max_bytes", 4096),
+                evidence_action=getattr(args, "evidence_action", ""),
             )
             print(block)
         except ValueError as e:
@@ -6342,7 +6683,7 @@ def cmd_integration_doctor(args):
         from .claude_install import QUALIFIED_CLAUDE_VERSION
         result["qualified_claude_version"] = QUALIFIED_CLAUDE_VERSION
         record = cfg.claude_path / "kindex-adapter.json"
-        result["adapter"] = json.loads(record.read_text()) if record.exists() else {"mode": "unmanaged"}
+        result["adapter"] = json.loads(record.read_text(encoding="utf-8")) if record.exists() else {"mode": "unmanaged"}
     except ConfigResolutionError:
         raise  # a command: main() prints the remedy and exits 2
     except Exception as error:
@@ -6456,7 +6797,11 @@ def cmd_setup_cron(args):
         # reminder delivery must never wait behind a slow maintenance run.
         if method == "launchd":
             from .setup import install_launchd, install_reminder_daemon
-            actions = install_launchd(cfg, dry_run=dry_run)
+            try:
+                actions = install_launchd(cfg, dry_run=dry_run)
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                raise SystemExit(2) from exc
             actions += install_reminder_daemon(cfg, dry_run=dry_run)
         else:
             from .setup import install_crontab
@@ -6477,16 +6822,16 @@ def cmd_setup_claude_md(args):
     if getattr(args, "install", False):
         claude_md = Path.home() / ".claude" / "CLAUDE.md"
         if claude_md.exists():
-            existing = claude_md.read_text()
+            existing = claude_md.read_text(encoding="utf-8")
             if any(marker in existing for marker in _KINDEX_BLOCK_MARKERS):
                 print("Kindex directives already present in CLAUDE.md")
                 return
-            with open(claude_md, "a") as f:
+            with open(claude_md, "a", encoding="utf-8", newline="\n") as f:
                 f.write("\n" + block)
             print(f"Appended kindex directives to {claude_md}")
         else:
             claude_md.parent.mkdir(parents=True, exist_ok=True)
-            claude_md.write_text(block)
+            claude_md.write_text(block, encoding="utf-8", newline="\n")
             print(f"Created {claude_md} with kindex directives")
     else:
         print(block)
@@ -6505,16 +6850,16 @@ def cmd_setup_agents_md(args):
         cfg = _config(args)
         agents_md = cfg.codex_path / "AGENTS.md" if getattr(args, "global_install", False) else Path.cwd() / "AGENTS.md"
         if agents_md.exists():
-            existing = agents_md.read_text()
+            existing = agents_md.read_text(encoding="utf-8")
             if any(marker in existing for marker in _KINDEX_BLOCK_MARKERS):
                 print(f"Kindex directives already present in {agents_md}")
                 return
-            with open(agents_md, "a") as f:
+            with open(agents_md, "a", encoding="utf-8", newline="\n") as f:
                 f.write("\n" + block)
             print(f"Appended kindex directives to {agents_md}")
         else:
             agents_md.parent.mkdir(parents=True, exist_ok=True)
-            agents_md.write_text(block)
+            agents_md.write_text(block, encoding="utf-8", newline="\n")
             print(f"Created {agents_md} with kindex directives")
     else:
         print(block)
@@ -6548,16 +6893,16 @@ def cmd_setup_gemini_md(args):
         cfg = _config(args)
         gemini_md = cfg.gemini_path / "GEMINI.md"
         if gemini_md.exists():
-            existing = gemini_md.read_text()
+            existing = gemini_md.read_text(encoding="utf-8")
             if any(marker in existing for marker in _KINDEX_BLOCK_MARKERS):
                 print(f"Kindex directives already present in {gemini_md}")
                 return
-            with open(gemini_md, "a") as f:
+            with open(gemini_md, "a", encoding="utf-8", newline="\n") as f:
                 f.write("\n" + block)
             print(f"Appended kindex directives to {gemini_md}")
         else:
             gemini_md.parent.mkdir(parents=True, exist_ok=True)
-            gemini_md.write_text(block)
+            gemini_md.write_text(block, encoding="utf-8", newline="\n")
             print(f"Created {gemini_md} with kindex directives")
     else:
         print(block)
@@ -6611,6 +6956,22 @@ def cmd_setup_opencode_mcp(args):
     else:
         from .setup import install_opencode_mcp
         actions = install_opencode_mcp(cfg, dry_run=dry_run)
+
+    for a in actions:
+        print(f"  {a}")
+
+
+def cmd_setup_muse_mcp(args):
+    """Install/uninstall Kindex as a Muse MCP server."""
+    cfg = _config(args)
+    dry_run = getattr(args, "dry_run", False)
+
+    if getattr(args, "uninstall", False):
+        from .setup import uninstall_muse_mcp
+        actions = uninstall_muse_mcp(cfg, dry_run=dry_run)
+    else:
+        from .setup import install_muse_mcp
+        actions = install_muse_mcp(cfg, dry_run=dry_run)
 
     for a in actions:
         print(f"  {a}")
@@ -6671,7 +7032,7 @@ def cmd_setup_cursor_rules(args):
             print(f"Kindex Cursor rule already present at {rule_path}")
             return
         rule_path.parent.mkdir(parents=True, exist_ok=True)
-        rule_path.write_text(block)
+        rule_path.write_text(block, encoding="utf-8", newline="\n")
         print(f"Created {rule_path} with kindex directives")
     else:
         print(block)
@@ -7108,33 +7469,11 @@ def _config_write(key: str, value: str, config_path: str | None = None,
         from .config import _resolve_path
         path = _resolve_path(config_path)
     elif global_:
-        from .config import _effective_global_paths, _contained_resolve
-        path = None
-        for p in _effective_global_paths():
-            p = _contained_resolve(p)
-            if p is not None and p.exists():
-                path = p
-                break
+        from .config import _global_write_path
+        path = _global_write_path()
         if path is None:
-            path = _effective_global_paths()[0]
-            contained = _contained_resolve(path)
-            if contained is None:
-                # Symlink escaped the root — don't write through it.
-                # Fall back to a path inside the root that doesn't go
-                # through the symlink.
-                from .config import _bound_root as _br
-                if _br is not None:
-                    path = _br / "kin.yaml"
-                else:
-                    path = Path.home() / "kin.yaml"
-            else:
-                path = contained
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-            except (FileNotFoundError, OSError):
-                # Dangling symlink or broken parent — fall back to
-                # a path that doesn't go through the symlink.
-                path = Path.home() / "kin.yaml"
+            print("Error: the global config path escapes the bound root", file=sys.stderr)
+            sys.exit(1)
     else:
         from .config import (
             _contained_resolve,
@@ -7164,14 +7503,14 @@ def _config_write(key: str, value: str, config_path: str | None = None,
 
     # Load existing or start fresh
     if path.exists():
-        data = yaml.safe_load(path.read_text()) or {}
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     else:
         data = {}
 
     _dotset(data, key, _coerce_value(value))
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False))
+        path.write_text(yaml.dump(data, default_flow_style=False, sort_keys=False), encoding="utf-8")
     except (FileNotFoundError, OSError) as e:
         print(f"Error: cannot write config to {path}: {e}", file=sys.stderr)
         sys.exit(1)
@@ -7179,11 +7518,80 @@ def _config_write(key: str, value: str, config_path: str | None = None,
 
 # ── parser ─────────────────────────────────────────────────────────────
 
-def _common(p):
-    p.add_argument("--config", help="Explicit config file (bypasses layering)")
-    p.add_argument("--data-dir", help="Override data directory")
-    p.add_argument("--profile", help="Use a named kindex profile (overrides auto-resolution)")
-    p.add_argument("--project-path", help="Project root/path for .kin config lookup")
+def cmd_practical_memory(args):
+    """Explicit practical-memory lane; read commands never open writable storage."""
+    from . import practical_memory
+    try:
+        request_path = Path(args.request_json)
+        if not request_path.is_absolute():
+            raise practical_memory.PracticalMemoryError("invalid_request")
+        try:
+            request = practical_memory._loads(request_path.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeError):
+            raise practical_memory.PracticalMemoryError("invalid_request") from None
+        from .practical_memory_host import run_practical_memory
+        result = run_practical_memory(_config(args), args.practical_action, request,
+                                      project_path=getattr(args, "project_path", None))
+        print(practical_memory._c(result).decode("utf-8"))
+    except practical_memory.PracticalMemoryError as exc:
+        print(_dumps({"error": {"code": exc.code, "message": exc.message}}))
+        raise SystemExit(1 if exc.code == "unavailable" else 2) from None
+    except ConfigResolutionError:
+        print(_dumps({"error": {"code": "scope_mismatch", "message": "Practical memory scope is unavailable"}}))
+        raise SystemExit(2) from None
+    except (sqlite3.Error, OSError, RuntimeError):
+        print(_dumps({"error": {"code": "unavailable", "message": "Practical memory storage is unavailable"}}))
+        raise SystemExit(1) from None
+
+
+def cmd_correction_references(args):
+    """Explicit v8 host adapter; source/request data never supplies grants."""
+    from . import correction_references as references
+    try:
+        request_path = Path(args.request_json)
+        if not request_path.is_absolute():
+            raise references.ReferenceError("invalid_request")
+        try:
+            request = references._loads(request_path.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeError):
+            raise references.ReferenceError("invalid_request") from None
+        from .practical_memory_host import run_correction_references
+        result = run_correction_references(_config(args), args.v8_operation, request,
+            project_path=getattr(args, "project_path", None),
+            metadata_encoding=getattr(args, "metadata_encoding", "full"),
+            incoming_later=getattr(args, "incoming_later", False), recorded_at=operation_now())
+        print(references._j(result).decode("utf-8"))
+    except references.ReferenceError as exc:
+        print(references._j({"error": {"code": exc.code, "message": "Correction reference operation is unavailable"}}).decode("utf-8"))
+        raise SystemExit(1 if exc.code == "unavailable" else 2) from None
+    except (ConfigResolutionError, sqlite3.Error, OSError, RuntimeError):
+        print(references._j({"error": {"code": "unavailable", "message": "Correction reference storage or host context is unavailable"}}).decode("utf-8"))
+        raise SystemExit(1) from None
+
+
+def cmd_project(args):
+    """Manage machine-local knowledge eligibility without opening a graph."""
+    from .project_store import project_knowledge_state, set_project_knowledge_state
+
+    root = Path(args.project_path).expanduser()
+    try:
+        if args.project_action == "status":
+            decision = project_knowledge_state(root)
+        else:
+            decision = set_project_knowledge_state(
+                root, "established" if args.project_action == "establish" else "wip",
+                Path(args.data_dir) if args.data_dir else None)
+    except (OSError, ValueError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        raise SystemExit(2) from None
+    print(_dumps({"project_path": str(root), **decision}))
+
+
+def _common(p, *, action="store"):
+    p.add_argument("--config", action=action, help="Explicit config file (bypasses layering)")
+    p.add_argument("--data-dir", action=action, help="Override data directory")
+    p.add_argument("--profile", action=action, help="Use a named kindex profile (overrides auto-resolution)")
+    p.add_argument("--project-path", action=action, help="Project root/path for .kin config lookup")
     p.add_argument("--json", action="store_true", help="JSON output")
 
 
@@ -7194,6 +7602,44 @@ def build_parser() -> argparse.ArgumentParser:
                                 description="Knowledge graph that learns from your conversations")
     p.add_argument("--version", action="store_true")
     sub = p.add_subparsers(dest="command")
+
+    project = sub.add_parser("project", help="Approve or pause automatic project knowledge")
+    project_sub = project.add_subparsers(dest="project_action", required=True)
+    for action in ("status", "establish", "wip"):
+        command = project_sub.add_parser(action)
+        command.add_argument("--project-path", required=True, help="Exact workspace root")
+        command.add_argument("--data-dir", help="Approved graph directory (default: repo-local store)")
+        command.set_defaults(func=cmd_project)
+
+    practical = sub.add_parser("practical-memory", help="Opt-in source-bound context and local receipts")
+    practical_sub = practical.add_subparsers(dest="practical_action", required=True)
+    for action in ("prepare", "persist", "index", "audit", "ack", "organize"):
+        command = practical_sub.add_parser(action)
+        command.add_argument("--request-json", required=True, help="Absolute path to a strict JSON request")
+        _common(command)
+        command.set_defaults(func=cmd_practical_memory)
+
+    for action in ("reference", "expand"):
+        command = practical_sub.add_parser(action, help="Opt-in scoped correction references")
+        command.add_argument("--request-json", required=True, help="Absolute path to strict JSON request")
+        command.add_argument("--incoming-later", action="store_true", help="Opt in to bounded incoming later notes")
+        if action == "expand":
+            command.add_argument("--metadata-encoding", choices=("full", "lossless_common"), default="full")
+        _common(command)
+        command.set_defaults(func=cmd_correction_references, v8_operation=action)
+    corrections = practical_sub.add_parser("correction", help="Explicit append-only correction declarations")
+    correction_sub = corrections.add_subparsers(dest="correction_action", required=True)
+    for action in ("add", "retire"):
+        command = correction_sub.add_parser(action)
+        command.add_argument("--request-json", required=True, help="Absolute path to strict JSON assertion/request")
+        _common(command)
+        command.set_defaults(func=cmd_correction_references, v8_operation="correction_"+action)
+    dream = practical_sub.add_parser("dream-index", help="Import a pre-query advisory index")
+    dream_sub = dream.add_subparsers(dest="dream_index_action", required=True)
+    command = dream_sub.add_parser("import")
+    command.add_argument("--request-json", required=True, help="Absolute path to strict compiled JSON index")
+    _common(command)
+    command.set_defaults(func=cmd_correction_references, v8_operation="dream_import")
 
     k = sub.add_parser("kinbase", help="Read Kinbase evidence or submit repository observations")
     ks = k.add_subparsers(dest="kinbase_action", required=True)
@@ -7254,16 +7700,16 @@ def build_parser() -> argparse.ArgumentParser:
     # quarantined automatic-capture review
     s = sub.add_parser(
         "candidate",
-        help="Stage, list, inspect, review, prune, or erase quarantined captures",
+        help="Stage, list, inspect, replay, review, prune, or erase quarantined captures",
         description=(
-            "Stage, list, inspect, review, prune, or erase quarantined captures. "
+            "Stage, list, inspect, replay, review, prune, or erase quarantined captures. "
             "`candidate create` reads exactly one bounded JSON object from stdin; "
             "capture content is never accepted as command-line arguments."
         ),
     )
     s.add_argument(
         "candidate_action",
-        choices=["create", "list", "show", "accept", "reject", "prune", "erase"],
+        choices=["create", "list", "show", "replay", "accept", "reject", "prune", "erase"],
     )
     s.add_argument("candidate_id", nargs="?")
     s.add_argument(
@@ -7273,12 +7719,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.add_argument("--limit", type=int, default=20)
     s.add_argument("--review-token", help="Freshness token returned by candidate show")
+    replay = s.add_argument_group("Read-only shadow replay")
+    replay.add_argument("--target-node-id", action=_CandidateOption, help="Exact baseline node ID")
+    replay.add_argument("--evidence-node-id", action="append", help="Exact evidence node ID (repeatable)")
+    replay.add_argument("--evidence-session-id", action=_CandidateOption, help="Owner of selected retained evidence")
+    replay.add_argument("--evidence-id", action="append", help="Retained evidence UUID (repeatable)")
+    replay.add_argument("--at", action=_CandidateOption, help="Required RFC 3339 evaluation instant")
+    replay.add_argument("--replay-id", action=_CandidateOption, help="Caller-supplied replay identity")
+    replay.add_argument("--expected-receipt-sha256", action=_CandidateOption, help="Recheck a previous shadow receipt")
     s.add_argument("--by", help="Asserted reviewer identifier")
     s.add_argument("--method", help="Asserted verification method")
     s.add_argument("--code", help="Bounded machine disposition code")
     s.add_argument("--valid-at", help="Validity start (timezone-aware RFC 3339)")
     s.add_argument("--invalid-at", help="Exclusive validity end (timezone-aware RFC 3339)")
-    _common(s)
+    _common(s, action=_CandidateOption)
     s.set_defaults(func=cmd_candidate)
 
     s = sub.add_parser("verify", help="Assert verification and optional valid time for a node")
@@ -7347,6 +7801,16 @@ def build_parser() -> argparse.ArgumentParser:
                         "current state (clears its stale marker)")
     _common(s)
     s.set_defaults(func=cmd_stale)
+
+    # mask — known-secret masking maintenance
+    s = sub.add_parser("mask", help="Find or mask known secret values already stored")
+    mask_sub = s.add_subparsers(dest="mask_action", required=True)
+    ms = mask_sub.add_parser(
+        "scan", help="Count stored occurrences per key name (never values)")
+    ms.add_argument("--apply", action="store_true",
+                    help="Rewrite them as $NAME after a recovery snapshot")
+    _common(ms)
+    ms.set_defaults(func=cmd_mask)
 
     # learn
     s = sub.add_parser("learn", help="Extract knowledge from sessions/inbox")
@@ -7548,7 +8012,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Regenerate the LLM prompt cache codebook")
     s.add_argument("--conversation-id", help="Conversation/session id for scoped reminders")
     s.add_argument("--adapter", default="claude",
-                   choices=["plain", "claude", "codex", "antigravity", "opencode"],
+                   choices=["plain", "claude", "codex", "antigravity", "opencode", "cursor"],
                    help="Hook output adapter for client hook protocols")
     s.add_argument("--agent-instance", help="Agent instance/conversation override key")
     _common(s)
@@ -7609,6 +8073,19 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Set as default_profile (for create)")
     _common(s)
     s.set_defaults(func=cmd_profile)
+
+    # Offline recall metadata, independently switchable at retrieval time.
+    s = sub.add_parser("recall-cues", help="Build or inspect offline recall metadata")
+    _common(s)
+    cue_sub = s.add_subparsers(dest="recall_cues_action", required=True)
+    cs = cue_sub.add_parser("build", help="Build/rebuild a bounded set of source cues")
+    cs.add_argument("--node", dest="node_ids", action="append", help="Source ID (repeatable)")
+    cs.add_argument("--limit", type=int, default=100, help="Maximum sources (1..1000)")
+    _common(cs)
+    cs.set_defaults(func=cmd_recall_cues)
+    cs = cue_sub.add_parser("status", help="Count stored cue sets and cues")
+    _common(cs)
+    cs.set_defaults(func=cmd_recall_cues)
 
     # embed
     s = sub.add_parser("embed", help="Index and maintain vector search")
@@ -7824,6 +8301,13 @@ def build_parser() -> argparse.ArgumentParser:
     _common(s)
     s.set_defaults(func=cmd_setup_opencode_mcp)
 
+    # setup-muse-mcp
+    s = sub.add_parser("setup-muse-mcp", help="Install Kindex MCP server into Muse")
+    s.add_argument("--dry-run", action="store_true", help="Show what would be done")
+    s.add_argument("--uninstall", action="store_true", help="Remove installed MCP server")
+    _common(s)
+    s.set_defaults(func=cmd_setup_muse_mcp)
+
     # setup-opencode-hooks
     s = sub.add_parser("setup-opencode-hooks",
                        help="Install the Kindex OpenCode plugin (session-start priming)")
@@ -7901,10 +8385,15 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("sim", help="Sim supervisory check-in runtime controls")
     s.add_argument("sim_action", nargs="?", default="status",
                    choices=["status", "on", "off", "enable", "disable", "inherit",
-                            "check", "drain", "guidance"],
+                            "check", "drain", "guidance", "attention", "backoff", "clear-control", "ack", "control-status"],
                    help="Action: status, on/off (kill switch), inherit, check, drain, guidance")
     s.add_argument("--text", help="Window for `check`, or guidance text for `guidance`")
     s.add_argument("--clear", action="store_true", help="With `guidance`: clear it")
+    scope = s.add_mutually_exclusive_group()
+    scope.add_argument("--conversation-id")
+    scope.add_argument("--store", dest="store_scope", action="store_true")
+    s.add_argument("--duration-seconds", type=int)
+    s.add_argument("--review-id")
     _common(s)
     s.set_defaults(func=cmd_sim)
 
@@ -7986,6 +8475,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     # dream
     s = sub.add_parser("digest", help="Digest ingested conversations (directives, summaries)")
+    s.add_argument("--claims", action="store_true",
+                   help="Give already-digested conversations turn-level claims in place of their facts")
     _common(s)
     s.set_defaults(func=cmd_digest)
 
@@ -8021,6 +8512,59 @@ def build_parser() -> argparse.ArgumentParser:
     _common(s)
     s.set_defaults(func=cmd_watch)
 
+    # Additive query context is an explicit readonly operation; old search,
+    # resume, hooks and their defaults retain their existing behavior.
+    s = sub.add_parser("context-query", help="Prepare scoped query context with optional additive handoff")
+    s.add_argument("query", help="Literal query (quote multiword queries)")
+    s.add_argument("--source-bytes", type=int, required=True, help="Independent serialized source UTF-8 ceiling (0..16384)")
+    s.add_argument("--top-k", type=int, default=6, help="Native RRF candidates (1..10)")
+    s.add_argument("--client", help="Explicit local operator client choice; must agree with configured client")
+    s.add_argument("--include-handoff", action="store_true")
+    s.add_argument("--evidence-session-id", help="Original stable session ID")
+    s.add_argument("--handoff-bytes", type=int, default=0, help="Additional serialized handoff UTF-8 ceiling (0..16384)")
+    s.add_argument("--selection", choices=("query_candidates", "explicit_selected"), default="query_candidates")
+    s.add_argument("--evidence-id", action="append", help="Canonical UUID; repeat to narrow original captures")
+    s.add_argument("--action", default="", help="Exact prerequisite context action key")
+    s.add_argument("--at", help="One timezone-aware RFC3339 evaluation instant")
+    _common(s)
+    s.set_defaults(func=cmd_context_query)
+
+    s = sub.add_parser("context-evidence", allow_abbrev=False,
+                       help="Check exact retained evidence IDs and emit one all-or-none manifest")
+    s.add_argument("--evidence-session-id", required=True, action=_ManifestOption, metavar="ID",
+                   help="Original stable session ID")
+    s.add_argument("--evidence-id", required=True, action="append", metavar="UUID",
+                   help="Canonical lowercase evidence UUID, repeat for up to 12 unique IDs")
+    s.add_argument("--manifest-bytes", action=_ManifestOption, type=_manifest_bytes, metavar="N",
+                   help="Canonical JSON byte ceiling (512..8192, default 4096)")
+    s.add_argument("--client", action=_ManifestOption, help="Local client matching the process binding")
+    _common(s, action=_ManifestOption)
+    s.set_defaults(func=cmd_context_evidence)
+
+    # Explicit source-bound evidence, with no alternate database locator input.
+    evidence = sub.add_parser("evidence", help="Retain and inspect session evidence")
+    evidence_sub = evidence.add_subparsers(dest="evidence_command", required=True)
+    for command in ("snapshot", "retain", "inspect", "project"):
+        ep = evidence_sub.add_parser(command)
+        _common(ep)
+        ep.set_defaults(func=cmd_evidence)
+        if command in ("snapshot", "retain"):
+            ep.add_argument("--node", required=True)
+        if command != "snapshot":
+            ep.add_argument("--session-id", required=True)
+        if command == "retain":
+            ep.add_argument("--expected-source-sha256", required=True)
+            ep.add_argument("--expected-metadata-sha256", required=True)
+            ep.add_argument("--start-byte", required=True, type=int)
+            ep.add_argument("--end-byte", required=True, type=int)
+            ep.add_argument("--operation-id", required=True)
+            ep.add_argument("--cue", default="")
+            ep.add_argument("--kind", default="evidence", choices=("evidence", "prerequisite_context"))
+        if command in ("retain", "project"):
+            ep.add_argument("--action", default="")
+        if command == "project":
+            ep.add_argument("--max-aux-bytes", type=int, default=4096)
+
     # tag (session tags)
     s = sub.add_parser("tag", help="Session tag management (start, update, resume, etc.)")
     s.add_argument("tag_action",
@@ -8036,6 +8580,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--done", help="Mark items as done / remove from remaining (comma-separated)")
     s.add_argument("--status", help="Filter by status (for list: active/paused/completed)")
     s.add_argument("--project", action="store_true", help="Filter by current project (for list)")
+    s.add_argument("--include-evidence", action="store_true", help="Append explicit session evidence")
+    s.add_argument("--evidence-session-id", help="Stable session ID required for evidence")
+    s.add_argument("--evidence-max-bytes", type=int, default=4096, help="Additional evidence UTF-8 byte ceiling")
+    s.add_argument("--evidence-action", default="", help="Exact prerequisite context action key")
     s.add_argument(
         "--tokens",
         type=int,
@@ -8124,6 +8672,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--at", help="Time spec: 'in 30 minutes', 'every weekday at 9am', etc.")
     s.add_argument("--priority", choices=["low", "normal", "high", "urgent"])
     s.add_argument("--channel", help="Notification channels (comma-separated)")
+    s.add_argument("--destination", help="Notification output: /dev/null, absolute file/device path, fd:N, or HTTP(S) URL")
     s.add_argument("--tag", dest="tag_str", help="Tags (comma-separated)")
     s.add_argument("--status", help="Filter (for list): active, snoozed, fired, all")
     s.add_argument("--reminder-id", help="Reminder ID (for show/snooze/done/cancel)")
@@ -8132,9 +8681,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--instructions", dest="action_instructions",
                    help="NL instructions for Claude (triggers claude -p mode)")
     s.add_argument("--action-mode", dest="action_mode",
-                   choices=["shell", "claude", "codex", "opencode", "auto"], default="auto",
+                   choices=["shell", "claude", "codex", "opencode", "cursor", "antigravity", "muse", "auto"], default="auto",
                    help="Execution mode (default: auto)")
-    s.add_argument("--wake", dest="wake_client", choices=["codex", "opencode"],
+    s.add_argument("--wake", dest="wake_client", choices=["codex", "claude", "antigravity", "cursor", "opencode", "muse"],
                    help="Wake a headless agent when due")
     s.add_argument("--wake-session", "--session", dest="wake_session_id",
                    help="Host session id to resume for --wake; 'last' is resolved to "
@@ -8299,6 +8848,18 @@ def _degrade_hook_failure(args, exc: BaseException) -> None:
                   file=sys.stderr)
 
 
+def _antigravity_repeat_invocation(adapter: str, payload) -> bool:
+    """PreInvocation fires before every model call of a turn. A repeated
+    diagnostic is a new instruction each time, and agents chase it instead of
+    the user's work, so one says it only on the turn's first call."""
+    if adapter != "antigravity" or not isinstance(payload, dict):
+        return False
+    try:
+        return int(payload.get("invocationNum") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 def _degraded_hook_output(args, exc: BaseException) -> str:
     from .agent_adapters import normalize_adapter, render_hook_context
 
@@ -8308,8 +8869,13 @@ def _degraded_hook_output(args, exc: BaseException) -> str:
             + (f"{remedy}; " if remedy else "")
             + "session starting without memory context")
     if command == "prime":
+        if normalize_adapter(getattr(args, "adapter", None)) == "cursor":
+            # Cursor reads sessionStart output as JSON; plain text would be dropped.
+            return render_hook_context(line, adapter="cursor", event="sessionStart") + "\n"
         return line + "\n"
     adapter = normalize_adapter(getattr(args, "adapter", None) or "plain")
+    if _antigravity_repeat_invocation(adapter, getattr(args, "hook_payload", None)):
+        return ""
     if command == "agent-prime-hook":
         rendered = render_hook_context(
             line, adapter=adapter, event=getattr(args, "event", None) or "PreInvocation")
@@ -8353,6 +8919,7 @@ def main():
         SchemaMigrationError,
         UnsupportedSchemaVersionError,
     )
+    from .vectors import EmbeddingFingerprintMismatch
 
     parser = build_parser()
     args = parser.parse_args()
@@ -8379,6 +8946,7 @@ def main():
                 args.func(args)
             except (
                 ConfigResolutionError,
+                EmbeddingFingerprintMismatch,
                 ProfileMismatchError,
                 SchemaMigrationError,
                 UnsupportedSchemaVersionError,

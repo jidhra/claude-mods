@@ -192,6 +192,7 @@ class TestEmbeddingQuarantine:
         assert node_id not in _quarantine(store)["items"]
 
     def test_successful_direct_reindex_retires_quarantine(self, store, monkeypatch):
+        store.config.embedding.dimensions = 1
         node_id = store.add_node("Recovered", content="body")
         text = vectors._embedding_text_for_node(store.get_node(node_id))
         store.set_meta(QUARANTINE_META, json.dumps({"version": 1, "items": {
@@ -201,6 +202,14 @@ class TestEmbeddingQuarantine:
             },
         }}))
         store.conn.execute("CREATE TABLE node_vectors (node_id TEXT PRIMARY KEY, embedding BLOB)")
+        vectors._ensure_vector_meta_table(store)
+        # The mocked index is compatible, not a legacy index with unknown identity.
+        store.conn.execute("CREATE TABLE vec_meta (key TEXT PRIMARY KEY, value TEXT)")
+        store.conn.executemany("INSERT INTO vec_meta(key,value) VALUES (?,?)", [
+            ("embedding_fingerprint", vectors.embedding_fingerprint(store.config)),
+            ("embedding_dim", str(vectors._get_embedding_dim(store.config))),
+        ])
+        store.conn.commit()
         monkeypatch.setattr(vectors, "ensure_vec_table", lambda _store: True)
         monkeypatch.setattr(vectors, "_embed_document_chunks", lambda *_args, **_kwargs: [{
             "index": 0, "text": text, "embedding": [0.1],
@@ -221,7 +230,8 @@ class TestEmbeddingQuarantine:
             lambda *_args: vectors._EmbeddingOutcome(False, terminal=True, kind="input_too_large"),
         )
 
-        assert drain_embedding_queue(store)["status"] == "ok"
+        # A terminal failure may drain the queue, but is not successful work.
+        assert drain_embedding_queue(store)["status"] != "ok"
         assert _quarantine(store)["items"][node_id]["attempts"] == 1
 
     def test_enqueue_persists_when_caller_has_pending_dml(self, store):

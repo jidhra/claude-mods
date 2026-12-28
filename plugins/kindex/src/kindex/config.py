@@ -9,7 +9,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
 
 import yaml
-from pydantic import BaseModel, Field, PrivateAttr, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
+
+from .secret_mask import SecretMaskConfig
+from .secret_mask import configure as configure_secret_mask
 
 
 # ── Config-resolution test seam (V1, AMENDMENT 1 contract) ──────────────
@@ -106,27 +109,31 @@ def bound_root(root: str | os.PathLike) -> Iterator[Path]:
 # Global (user-level) is loaded first, then local (project-level) overrides.
 # These are the UNBOUND defaults; when a binding is active, _bound_global_paths
 # and _bound_local_paths resolve them under the bound root instead.
-_GLOBAL_PATHS = [
-    Path.home() / ".config" / "kindex" / "kin.yaml",  # XDG-ish
-    Path.home() / ".config" / "conv" / "conv.yaml",   # legacy
-]
+def _home_config_paths(home: Path) -> list[Path]:
+    return [
+        home / ".config" / "kindex" / "kin.yaml",  # XDG-ish
+        home / ".config" / "conv" / "conv.yaml",   # legacy
+    ]
+
+
+# None derives the global paths from HOME at each call; a list pins them.
+_GLOBAL_PATHS: list[Path] | None = None
 _LOCAL_PATHS = [
     Path(".kin") / "config",                           # cwd (repo-local, .kin/ directory)
     Path("kin.yaml"),                                  # cwd (explicit)
     Path("conv.yaml"),                                 # legacy
 ]
 # Flat list for backward compat (used by config set to find first existing)
-_SEARCH_PATHS = _LOCAL_PATHS + _GLOBAL_PATHS
+_SEARCH_PATHS = _LOCAL_PATHS + _home_config_paths(Path.home())
 
 
 def _effective_global_paths() -> list[Path]:
     """Global config paths, under the bound root when bound."""
     if _bound_root is not None:
-        return [
-            _bound_root / ".config" / "kindex" / "kin.yaml",
-            _bound_root / ".config" / "conv" / "conv.yaml",
-        ]
-    return list(_GLOBAL_PATHS)
+        return _home_config_paths(_bound_root)
+    if _GLOBAL_PATHS is not None:
+        return list(_GLOBAL_PATHS)
+    return _home_config_paths(Path.home())
 
 
 def _effective_local_paths() -> list[Path]:
@@ -213,6 +220,33 @@ def _contained_resolve(path: str | Path) -> Path | None:
         except ValueError:
             return None  # Symlink escaped the root — unusable
     return resolved
+
+
+def _global_write_path() -> Path | None:
+    """The global kin.yaml a write goes to: the first contained candidate that
+    exists, else the first candidate, made ready to write.
+
+    Under a binding no returned path is outside the root (R1.5): an escaping
+    symlink or an unusable parent falls back to ``<root>/kin.yaml``, never the
+    real HOME, and None means that fallback escapes too.
+    """
+    for candidate in _effective_global_paths():
+        candidate = _contained_resolve(candidate)
+        if candidate is not None and candidate.is_file():
+            return candidate
+    if _bound_root is not None:
+        fallback = _contained_resolve(_bound_root / "kin.yaml")
+    else:
+        fallback = Path.home() / "kin.yaml"
+    path = _contained_resolve(_effective_global_paths()[0]) or fallback
+    if path is None:
+        return None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        # Dangling symlink or a file where a directory should be.
+        path = fallback
+    return path
 
 
 class ProfileEntry(BaseModel):
@@ -315,48 +349,55 @@ class LLMConfig(BaseModel):
     cache_control: bool = True
     codebook_min_weight: float = 0.5
     tier2_max_tokens: int = 4000
+    timeout: float = Field(6.0, gt=0, le=3600, allow_inf_nan=False)
 
 
 class AskConfig(BaseModel):
     """`kin ask`: how a question is searched for and answered (see answer.py).
     These settings decide LLM spend, so only user config may set them (see
-    _PROJECT_LAYER_UNTRUSTED_KEYS), and each is bounded."""
+    _PROJECT_LAYER_UNTRUSTED_KEYS), and each is bounded.
+
+    The defaults are for agents asking about their own graph. `preset:
+    benchmark` restores the configuration the published LoCoMo, LongMemEval-S
+    and BEAM scores were measured with (ask_presets.BENCHMARK_ASK); any option
+    set explicitly still wins over the preset."""
+    preset: Literal["agent", "benchmark"] = "agent"  # the defaults: for agents, or as benchmarked
     plan: bool = False               # an LLM planner writes the searches (one more call); else the wording decides
     top_k: int = Field(default=60, ge=1, le=200)               # nodes retrieved per search
     context_tokens: int = Field(default=5000, ge=1000, le=400000)  # evidence budget for a single-answer question
-    wide_context_tokens: int = Field(default=16000, ge=1000, le=400000)  # counts, lists, orderings, summaries, advice
+    wide_context_tokens: int = Field(default=8000, ge=1000, le=400000)  # counts, lists, orderings, summaries, advice
     excerpt: bool = True             # show only the messages of an excerpt that bear on the question
     profiles: bool = True            # show the profiles of the people a question is about (`kin digest` writes them)
     rules: Literal["intent", "all"] = "intent"  # answering rules: those for the kind of question, or all
     samples: int = Field(default=1, ge=1, le=9)  # independent answers; with more than one, an adjudication pass picks
     readings: bool = False           # answer each plausible reading when the answer depends on it
-    effort: Literal["minimal", "low", "medium", "high", "xhigh"] = "medium"  # reasoning effort, for providers that take one
-    plan_effort: Literal["minimal", "low", "medium", "high", "xhigh"] = "low"
-    hard_effort: Literal["", "medium", "high", "xhigh"] = "high"  # effort for counts, dates, orderings, updates, summaries ("" = effort)
+    effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] = "medium"  # reasoning effort, for providers that take one
+    plan_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] = "low"
+    hard_effort: Literal["", "none", "medium", "high", "xhigh"] = ""  # effort for counts, dates, orderings, updates, summaries ("" = effort)
     denials: bool = True             # "have I ever ...": also search for the user saying they never did it
     timeline: bool = True            # an ordering question reads conversation summaries first, as a summary does
-    reread: bool = True             # a draft that says the evidence lacks the answer is redrafted from whole excerpts
+    reread: bool = False             # a draft that says the evidence lacks the answer is redrafted from whole excerpts
     reread_tokens: int = Field(default=12000, ge=1000, le=400000)  # evidence budget of that second reading
     vote: bool = False               # with several samples, keep the answer most agree on instead of adjudicating
     all_facts_tokens: int = Field(default=0, ge=0, le=100000)  # show every fact when they fit in this many tokens (0: off)
     interleave: bool = False         # a count reads two facts, then one original source, instead of every fact first
-    dialogue_focus: bool = True    # prefer the matching exchange and keep named speakers distinct
-    episode_scope: bool = True     # resolve the episode before selecting values or date endpoints
+    dialogue_focus: bool = False    # prefer the matching exchange and keep named speakers distinct
+    episode_scope: bool = False     # resolve the episode before selecting values or date endpoints
     timeline_facets: bool = True   # order distinct requests, decisions and solutions rather than status snapshots
     history_coverage: bool = False  # give retrieved sessions a first turn before repeating one session
-    recall_only: bool = True       # missing recalled details stop at the missing field, without suggested substitutes
-    inference_candidates: bool = True  # answer inference questions with concrete, qualified candidates
+    recall_only: bool = False       # missing recalled details stop at the missing field, without suggested substitutes
+    inference_candidates: bool = False  # answer inference questions with concrete, qualified candidates
     date_anchors: bool = True      # preserve ambiguous week phrases; handle compound day expressions first
     directive_check: bool = False  # check required response fields without inventing missing metrics
-    count_scope: bool = True       # counting rules: exchanges, kept possessions, own totals; "just done" dates
-    count_readings: bool = True    # a count with uncertain items gives the certain count and the count with them
-    predicate_counts: bool = True  # count the requested action and unit; match repeated event identities
-    quantity_readings: bool = True  # compute supported numeric alternatives when scope or dates are ambiguous
-    window_readings: bool = True   # distinguish rolling and calendar readings of an unspecified last month
-    relative_focus: bool = True    # select a relative recall's mention/event anchor before similar episodes
-    event_reference: bool = True   # "ago when X" ends at X, rather than at today's date
-    subject_scope: bool = True     # require matching entities and user-attributed operands for recalled facts
-    approximate_state: bool = True  # a later approximate current value can update an earlier exact value
+    count_scope: bool = False       # counting rules: exchanges, kept possessions, own totals; "just done" dates
+    count_readings: bool = False    # a count with uncertain items gives the certain count and the count with them
+    predicate_counts: bool = False  # count the requested action and unit; match repeated event identities
+    quantity_readings: bool = False  # compute supported numeric alternatives when scope or dates are ambiguous
+    window_readings: bool = False   # distinguish rolling and calendar readings of an unspecified last month
+    relative_focus: bool = False    # select a relative recall's mention/event anchor before similar episodes
+    event_reference: bool = False   # "ago when X" ends at X, rather than at today's date
+    subject_scope: bool = False     # require matching entities and user-attributed operands for recalled facts
+    approximate_state: bool = False  # a later approximate current value can update an earlier exact value
     exchange_context: bool = True  # keep a short user turn preceding a matched assistant passage
     window_search: bool = True     # a question pointing at a span of time also searches deep inside that span
     window_tokens: int = Field(default=10000, ge=1000, le=400000)  # evidence budget for one recalled episode in such a span
@@ -366,35 +407,35 @@ class AskConfig(BaseModel):
     list_position: bool = True     # a question after the Nth item of a list reads conversation text whole, not excerpted
     # A memory of conversations between named people (not a user and an assistant)
     # reads more inference into casual talk: its own effort and the planner.
-    dialogue_effort: Literal["", "medium", "high", "xhigh"] = "xhigh"  # effort for every answer there ("" = effort/hard_effort)
-    dialogue_plan: bool = True     # the planner there only
+    dialogue_effort: Literal["", "medium", "high", "xhigh"] = ""  # effort for every answer there ("" = effort/hard_effort)
+    dialogue_plan: bool = False     # the planner there only
     dialogue_archive: bool = False  # read all live named-dialogue originals when the whole archive fits
     dialogue_sessions: bool = False  # index existing digests, then reserve space for intact source sessions
     dialogue_relation_plan: bool = False  # plan separate entity/attribute and surrounding-episode searches there
-    dialogue_context_tokens: int = Field(default=14000, ge=0, le=400000)  # single-answer evidence budget there (0: context_tokens)
-    large_effort: Literal["", "medium", "high", "xhigh"] = "xhigh"  # effort for every answer when the memory has over 1,000 nodes
-    fixed_clock: bool = True       # search recency is measured from the question's date (else the memory's latest conversation), not the wall clock
+    dialogue_context_tokens: int = Field(default=0, ge=0, le=400000)  # single-answer evidence budget there (0: context_tokens)
+    large_effort: Literal["", "medium", "high", "xhigh"] = ""  # effort for every answer when the memory has over 1,000 nodes
+    fixed_clock: bool = False       # without --as-of, search recency is measured from the memory's latest conversation, not the wall clock (--as-of always sets it)
     count_inventory: bool = False   # one quoted inventory; count distinct accepted rows locally (samples=1, no verify)
     plan_route: bool = False        # when plan is on, plan single dialogue recalls and inference/advice, not enumeration
     effort_route: bool = False      # effort for dialogue/large graphs; hard_effort (or high) for compact personal logs
     recall_relation: bool = False   # in named dialogues, answer the requested relation/category before related history
-    archive_clock: bool = True     # absent as_of, a named dialogue uses the latest live imported source date
-    component_updates: bool = True  # recurring schedules and since-start counts reconcile updates within their scope
-    remainder_quantities: bool = True  # gaps and tenure differences read both operands, then subtract
-    recall_candidates: bool = True  # relative mention recalls retain plausible alternatives when the episode is ambiguous
-    archival_time: bool = True     # unanchored named-dialogue durations and relative recalls use archive/report clocks
-    disposition_inference: bool = True  # third-person traits, choices and prior feelings use relevant supporting clues
-    large_landmarks: bool = True    # compact summary coverage in large user-assistant memories
-    large_recall_exchange: bool = True  # intact source chunks for explicitly recalled fields and advice
+    archive_clock: bool = False     # absent as_of, a named dialogue uses the latest live imported source date
+    component_updates: bool = False  # recurring schedules and since-start counts reconcile updates within their scope
+    remainder_quantities: bool = False  # gaps and tenure differences read both operands, then subtract
+    recall_candidates: bool = False  # relative mention recalls retain plausible alternatives when the episode is ambiguous
+    archival_time: bool = False     # unanchored named-dialogue durations and relative recalls use archive/report clocks
+    disposition_inference: bool = False  # third-person traits, choices and prior feelings use relevant supporting clues
+    large_landmarks: bool = False    # compact summary coverage in large user-assistant memories
+    large_recall_exchange: bool = False  # intact source chunks for explicitly recalled fields and advice
     large_value_updates: bool = False  # reconcile scalar reports, updates, goals and implementation evidence
-    large_response_contract: bool = True  # apply recorded response fields and advice preferences
-    large_claim_witnesses: bool = True  # literal occurrence and denial witnesses in large chats
-    large_span_witnesses: bool = True  # independent endpoint retrieval in large chats
-    large_summary_coverage: bool = True  # preserve distinct summary content at the landmark cap
+    large_response_contract: bool = False  # apply recorded response fields and advice preferences
+    large_claim_witnesses: bool = False  # literal occurrence and denial witnesses in large chats
+    large_span_witnesses: bool = False  # independent endpoint retrieval in large chats
+    large_summary_coverage: bool = False  # preserve distinct summary content at the landmark cap
     large_detail_binding: bool = False  # recalled particulars require the same entity, episode and field
-    large_claim_scan: bool = True  # seed existing denial witnesses from live original user turns
-    large_summary_methods: bool = True  # retain a relevant assistant explanation at the same summary cap
-    large_evidence_pack: bool = True  # bounded originals and existing summaries from the whole large chat
+    large_claim_scan: bool = False  # seed existing denial witnesses from live original user turns
+    large_summary_methods: bool = False  # retain a relevant assistant explanation at the same summary cap
+    large_evidence_pack: bool = False  # bounded originals and existing summaries from the whole large chat
     large_topic_sequence: bool = False  # source-turn order and distinct developments in large chats
     large_gap_retry: bool = False  # reserve input for one targeted reading of a declined or hedged recall
     large_day_arithmetic: bool = False  # elapsed days from explicit endpoints in a large-chat draft
@@ -412,7 +453,7 @@ class AskConfig(BaseModel):
     count_membership: bool = False   # with count_witnesses: coordinated clauses, service pickups and two-action counts
     count_example_membership: bool = True  # route existing membership guidance to matching inline user examples
     large_supplement_reserve: int = Field(default=0, ge=0, le=6000)  # evidence tokens kept free for the large-memory supplements
-    large_evidence_pack_intents: str = "aggregation,assistant_recall"  # comma-separated intents the evidence pack applies to ("" = all)
+    large_evidence_pack_intents: str = ""  # comma-separated intents the evidence pack applies to ("" = all)
     xhigh_intents: str = ""          # comma-separated intents answered at reasoning effort xhigh ("" = none)
     ordering_occurrences: bool = True  # attendance orderings retain literal completed reports and entity types
     large_order_ledger: bool = False  # one cited development list, sorted by imported conversation parts
@@ -420,20 +461,42 @@ class AskConfig(BaseModel):
     dialogue_field_values: bool = False  # bind recalled fields before selecting and phrasing values
     dialogue_episode_bindings: bool = True  # connect event dates and places within a supported episode
     dialogue_instance_identity: bool = True  # enumerate occurrences independently of their shared location
+    surface_first: bool = False      # surface the earliest matching statement instead of the latest
+    surface_first_asked: bool = False  # ... only when the question asks about a first or initial mention
+    evidence_only: bool = False      # return the assembled evidence without an answer call (the caller answers)
+    position_order: bool = False     # a day's excerpts in their order in the conversation, not by rank
+    rank_order: bool = False         # evidence in ranked order (most relevant first) rather than by date
+    position_labels: bool = False    # label each excerpt with its session and place in it, not only its date
+    fact_sources: bool = False       # show a fact with the message it came from (where recorded)
     max_input_tokens: int = Field(default=20000, ge=0, le=400000)  # cap on estimated input over all calls for one answer (0: none)
-    details: bool = True            # a question asking for particulars is answered only from particulars stated
+    details: bool = False            # a question asking for particulars is answered only from particulars stated
     verify: bool = False             # one cited draft, then a check against original source chunks
     verify_input_tokens: int = Field(default=20000, ge=4000, le=400000)  # total estimated input over all calls
     verify_draft_tokens: int = Field(default=6000, ge=1000, le=400000)  # first reading's evidence budget
     verify_source_tokens: int = Field(default=11000, ge=1000, le=400000)  # source reading, within the total limit
-    max_output_tokens: int = Field(default=16000, ge=256, le=128000)  # includes a reasoning model's reasoning
-    timeout_seconds: float = Field(default=600.0, gt=0, le=3600)
+    max_output_tokens: int = Field(default=4000, ge=256, le=128000)  # includes a reasoning model's reasoning (gpt-6-luna at medium used at most ~1k on 10k-token asks)
+    timeout_seconds: float = Field(default=120.0, gt=0, le=3600)
     seed: int = Field(default=0, ge=0, le=1000)  # numbers the samples drawn, so a rerun can draw fresh ones
+    premise_corrections: bool = True  # a question that gets a detail wrong is told what the record says
+    digest_directives: bool = False  # standing directives include ones `kin digest` read from imported chats (unconfirmed)
+
+    @model_validator(mode="after")
+    def _apply_preset(self):
+        """`preset: benchmark` fills every option the user left unset with its
+        benchmarked value; options set explicitly are kept."""
+        if self.preset == "benchmark":
+            from .ask_presets import BENCHMARK_ASK
+            for name, value in BENCHMARK_ASK.items():
+                if name not in self.model_fields_set:
+                    setattr(self, name, value)
+        return self
 
 
 class ConversationsConfig(BaseModel):
     """Conversation digests (conversations.py). User config only."""
     facts: bool = True               # also record each conversation's facts as dated nodes (keeps `kin ask` small)
+    claims: bool = False             # record turn-level claims, each tied to its message, instead of those facts
+    profiles: bool = False           # also write per-person profiles from the facts (one more call per changed person)
 
 
 class BudgetConfig(BaseModel):
@@ -485,6 +548,9 @@ class AttentionConfig(BaseModel):
     ])
     # `git` and `kin` are read-only only for these subcommands; any other
     # subcommand (push, commit, index, export, …) is an action and fires.
+    # A listed `git` subcommand is read-only only in its inspecting form:
+    # `git stash` saves the working tree and `git tag v1` creates a tag, so
+    # for those the arguments decide (attention._git_is_readonly_form).
     readonly_git_subcommands: list[str] = Field(default_factory=lambda: [
         "status", "log", "diff", "show", "branch", "rev-parse", "describe",
         "blame", "ls-files", "shortlog", "reflog", "whatchanged", "remote",
@@ -564,6 +630,27 @@ class AdvocateConfig(BaseModel):
     timeout: int = 300             # subprocess timeout for the Advocate run
 
 
+class AdaptiveSimConfig(BaseModel):
+    """Finite store-local scheduling controls; cadence remains opt-in."""
+    enabled: bool = False
+    min_interval_seconds: int = Field(default=60, ge=1, le=86400, strict=True)
+    base_interval_seconds: int = Field(default=300, ge=1, le=86400, strict=True)
+    max_interval_seconds: int = Field(default=3600, ge=1, le=86400, strict=True)
+    quiet_hysteresis: int = Field(default=2, ge=1, le=1000, strict=True)
+    jitter_fraction: float = Field(default=0.1, ge=0, le=0.5, allow_inf_nan=False)
+    failure_threshold: int = Field(default=3, ge=1, le=1000, strict=True)
+    circuit_cooldown_seconds: int = Field(default=300, ge=1, le=86400, strict=True)
+    advice_ttl_seconds: int = Field(default=900, ge=1, le=86400, strict=True)
+    max_override_seconds: int = Field(default=86400, ge=1, le=86400, strict=True)
+    max_receipts: int = Field(default=200, ge=1, le=10000, strict=True)
+
+    @model_validator(mode="after")
+    def interval_order(self):
+        if not self.min_interval_seconds <= self.base_interval_seconds <= self.max_interval_seconds:
+            raise ValueError("adaptive intervals must satisfy min <= base <= max")
+        return self
+
+
 class SimConfig(BaseModel):
     """Optional async Sim (Jeremy-simulacrum) supervisory check-in.
 
@@ -585,6 +672,7 @@ class SimConfig(BaseModel):
     decision) self-assess `stakes` and may recommend — or, if `advocate.enabled`,
     run — a deeper Advocate/Helland review.
     """
+    adaptive: AdaptiveSimConfig = Field(default_factory=AdaptiveSimConfig)
     backend: Literal["api", "antigravity", "codex", "claude", "ollama"] = "api"
     agent_model: str = ""
     agent_effort: Literal["low", "medium", "high"] = "low"
@@ -640,6 +728,14 @@ class SimConfig(BaseModel):
     triage_banter: bool = True
     # Deep escalation to Advocate (with the Helland seat). Off by default.
     advocate: AdvocateConfig = Field(default_factory=AdvocateConfig)
+
+
+class RecallCueConfig(BaseModel):
+    """Explicit offline cue preparation and opt-in supplemental retrieval."""
+
+    enabled: bool = False
+    candidate_limit: int = Field(default=20, ge=1, le=100, strict=True)
+    rank_weight: float = Field(default=0.10, gt=0, le=1, allow_inf_nan=False)
 
 
 class RankingConfig(BaseModel):
@@ -744,9 +840,24 @@ class ReminderConfig(BaseModel):
     # [reminders] to suppress the nudge for repos that don't want it.
     remind_kindex_usage: bool = True
     check_interval: int = 300
-    default_channels: list[str] = Field(default_factory=lambda: ["system"])
+    default_channels: list[str] = Field(default_factory=lambda: ["output"])
+    output_destination: str = "/dev/null"
+    output_timeout: float = Field(default=10.0, gt=0, le=60)
+
+    @field_validator("output_destination")
+    @classmethod
+    def _valid_output_destination(cls, value: str) -> str:
+        from .notify import validate_destination
+
+        return validate_destination(value)
+
     snooze_duration: int = 900
     auto_snooze_timeout: int = 300
+    # Each consecutive automatic snooze doubles the last, starting from
+    # snooze_duration, up to this cap. Without it an ignored reminder
+    # re-notified every 20 minutes indefinitely. Set equal to
+    # snooze_duration for the old fixed cadence.
+    auto_snooze_max: int = 86400
     idle_suppress_after: int = 600
     action_enabled: bool = True        # enable action execution on reminder fire
     # Never auto-execute an action overdue by more than this many seconds —
@@ -793,14 +904,35 @@ class CodeIngestConfig(BaseModel):
     (.unity/.prefab/.asset/...) and attach .meta GUIDs to module nodes.
     include_extensions: generic escape hatch mapping extra extensions to
     language labels, e.g. {".shader": "Unity Shader"}.
+    exclude: fnmatch globs for files to leave out, e.g. ["*.mat",
+    "client/Assets/Licensed/*"]. They add to the built-in excludes rather
+    than replace them, and match the file's path relative to the git
+    repository root (the ingested directory when it is not in a repo), so
+    a pattern means the same files whether the ingest targets the root or
+    a subdirectory. '*' crosses '/'. Files a new pattern covers are
+    retired on the next full ingest.
     """
 
     unity: bool = False
     include_extensions: dict[str, str] = Field(default_factory=dict)
+    exclude: list[str] = Field(default_factory=list)
+
+    @field_validator("exclude", mode="before")
+    @classmethod
+    def _one_pattern_is_a_list(cls, value: Any) -> Any:
+        # A bare string is one pattern, and an empty `exclude:` (None) is no
+        # patterns. Failing validation here would make the adapter fall back
+        # past the whole section, unity included.
+        if value is None:
+            return []
+        return [value] if isinstance(value, str) else value
 
 
 class Config(BaseModel):
     _project_path: Path | None = PrivateAttr(default=None)
+    # Original selected workspace spelling for indexing policy. Physical root
+    # resolution must not erase a marked/worktree ancestor of a symlink alias.
+    _project_input_path: Path | None = PrivateAttr(default=None)
     # Per-pass session routing predicate (set by daemon.cron_run_all and
     # cli.cmd_cron); callable(jsonl_path) -> bool. Never loaded from yaml.
     # When None, ingest builds one from profiles/active_profile (see
@@ -835,6 +967,7 @@ class Config(BaseModel):
     antigravity_cli_dir: str = "~/.gemini/antigravity-cli"
     opencode_dir: str = "~/.config/opencode"
     cursor_dir: str = "~/.cursor"
+    muse_dir: str = "~/.config/muse"
     agents: AgentsConfig = Field(default_factory=AgentsConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     ask: AskConfig = Field(default_factory=AskConfig)
@@ -846,10 +979,14 @@ class Config(BaseModel):
     sim: SimConfig = Field(default_factory=SimConfig)
     defaults: DefaultsConfig = Field(default_factory=DefaultsConfig)
     ranking: RankingConfig = Field(default_factory=RankingConfig)
+    recall_cues: RecallCueConfig = Field(default_factory=RecallCueConfig)
     grounding: GroundingConfig = Field(default_factory=GroundingConfig)
     reminders: ReminderConfig = Field(default_factory=ReminderConfig)
     work_policy: WorkPolicyConfig = Field(default_factory=WorkPolicyConfig)
     code_ingest: CodeIngestConfig = Field(default_factory=CodeIngestConfig)
+    # Mask known secret values (from env files such as ~/.profile) as $NAME
+    # wherever Kindex stores or shows text. User config only; absent = off.
+    secret_mask: SecretMaskConfig | None = None
     # Sequestered multi-profile storage. Profiles live in the GLOBAL kin.yaml:
     #   profiles: {work: {data_dir: ~/.kindex-work, roots: [~/Work]}}
     #   default_profile: personal
@@ -937,6 +1074,10 @@ class Config(BaseModel):
         return _resolve_path(self.cursor_dir)
 
     @property
+    def muse_path(self) -> Path:
+        return _resolve_path(self.muse_dir)
+
+    @property
     def resolved_project_dirs(self) -> list[Path]:
         return [_resolve_path(d) for d in self.project_dirs]
 
@@ -1016,8 +1157,10 @@ _PROJECT_LAYER_UNTRUSTED_KEYS = frozenset({
     "sim", "llm", "embedding", "budget", "agents", "attention",
     "profiles", "default_profile",
     "project_dirs", "claude_dir", "codex_dir", "gemini_dir", "antigravity_dir",
-    "antigravity_cli_dir", "opencode_dir", "cursor_dir",
+    "antigravity_cli_dir", "opencode_dir", "cursor_dir", "muse_dir",
     "user", "agent_id",
+    # Known-secret masking: a clone may neither switch it off nor weaken it.
+    "secret_mask",
     # LLM spend: how hard `kin ask` and conversation digests work.
     "ask", "conversations",
 })
@@ -1074,7 +1217,46 @@ def load_config(
     `profile:` key from the .kin chain > longest-prefix cwd match against
     profile roots > default_profile > legacy (active_profile stays None and
     data_dir is untouched).
+
+    Loading also installs the process-wide secret mask from the result's
+    ``secret_mask`` (user config only; see ``secret_mask.configure``).
     """
+    cfg = _load_config(config_path, project_path, profile, data_dir)
+    selected = project_path or os.environ.get("KIN_PROJECT_PATH") or os.environ.get("KIN_PROJECT")
+    # A bound configuration may not inspect paths outside its root, including
+    # a discarded ambient selector. Retain only its contained authority.
+    cfg._project_input_path = (_bound_root if _bound_root is not None else
+                               Path(selected or Path.cwd()).expanduser().absolute())
+    activate_secret_mask(cfg.secret_mask)
+    return cfg
+
+
+def activate_secret_mask(settings: SecretMaskConfig | None) -> None:
+    """Install (or, for None, remove) the process-wide known-secret mask."""
+    configure_secret_mask(settings, resolve=_resolve_path)
+
+
+def user_secret_mask() -> SecretMaskConfig | None:
+    """The ``secret_mask`` section of the user's own config file, if any.
+
+    For surfaces that load no ambient config (kindex-lite): masking only
+    removes data, so it follows the user wherever Kindex writes.
+    """
+    for path in _effective_global_paths():
+        path = _contained_resolve(path)
+        if path is not None and path.is_file():
+            raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            value = raw.get("secret_mask") if isinstance(raw, dict) else None
+            return SecretMaskConfig(**value) if isinstance(value, dict) else None
+    return None
+
+
+def _load_config(
+    config_path: str | Path | None,
+    project_path: str | Path | None,
+    profile: str | None,
+    data_dir: str | Path | None,
+) -> Config:
     project_root = resolve_project_root(project_path)
 
     if config_path:
@@ -1082,7 +1264,7 @@ def load_config(
         if not p.exists() and _bound_root is None:
             raise ValueError(f"Kindex config file not found: {config_path}")
         if p.exists():
-            data = yaml.safe_load(p.read_text()) or {}
+            data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
             kin_profile = data.pop("profile", None)
             cfg = _resolve_profile(Config(**data), profile, kin_profile,
                                    profiles_base=p.parent)
@@ -1102,7 +1284,7 @@ def load_config(
     for p in _effective_global_paths():
         p = _contained_resolve(p)
         if p is not None and p.is_file():
-            data = yaml.safe_load(p.read_text()) or {}
+            data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
             merged = _deep_merge(merged, data)
             profiles_base = p.parent
             break  # use first global found
@@ -1221,11 +1403,13 @@ def trusted_supervisor_config(project_path: str | Path, data_dir: str) -> Config
     for path in _effective_global_paths():
         path = _contained_resolve(path)
         if path is not None and path.is_file():
-            raw = yaml.safe_load(path.read_text()) or {}
+            raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
             data = {key: raw[key] for key in ("sim", "llm", "budget", "agents") if key in raw}
             break
     cfg = Config(**data, data_dir=data_dir)
     cfg._project_path = Path(project_path).resolve()
+    cfg._project_input_path = (_bound_root if _bound_root is not None else
+                               Path(project_path).expanduser().absolute())
     return cfg
 
 
@@ -1531,7 +1715,7 @@ def read_degraded_events(config: Config | None = None,
         try:
             if not path.exists():
                 continue
-            for raw in path.read_text(errors="replace").splitlines():
+            for raw in path.read_text(errors="replace", encoding="utf-8").splitlines():
                 try:
                     event = json.loads(raw)
                 except ValueError:
@@ -1682,7 +1866,7 @@ def _project_config_paths(project_root: Path) -> list[Path]:
 def _load_kin_config_with_inheritance(path: Path) -> dict:
     """Load a .kin config, resolving inherits and merging ancestors."""
     if path.name != "config" or path.parent.name != ".kin":
-        return yaml.safe_load(path.read_text()) or {}
+        return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
 
     chain = _resolve_kin_chain(path)
     return _merge_kin_chain(chain)
@@ -1696,7 +1880,7 @@ def _resolve_kin_chain(path: Path, remaining: int = 5, seen: set[str] | None = N
         return []
     seen.add(key)
 
-    data = yaml.safe_load(resolved.read_text()) or {}
+    data = yaml.safe_load(resolved.read_text(encoding="utf-8")) or {}
     data["_source"] = key
     chain = [data]
 
@@ -1710,8 +1894,23 @@ def _merge_kin_chain(chain: list[dict]) -> dict:
     merged: dict = {}
     for layer in reversed(chain):
         clean = {k: v for k, v in layer.items() if not k.startswith("_") and k != "inherits"}
-        merged = _deep_merge_with_lists(merged, clean)
+        merged = _deep_merge_with_lists(merged, _normalize_kin_layer(clean))
     return merged
+
+
+def _normalize_kin_layer(layer: dict) -> dict:
+    # A bare-string code_ingest.exclude is one pattern and an empty one
+    # (None) is none. Listify it per layer so the merge unions it with
+    # another layer's list instead of replacing it.
+    section = layer.get("code_ingest")
+    if not isinstance(section, dict) or "exclude" not in section:
+        return layer
+    value = section["exclude"]
+    if value is None:
+        value = []
+    elif isinstance(value, str):
+        value = [value]
+    return {**layer, "code_ingest": {**section, "exclude": value}}
 
 
 def _deep_merge_with_lists(base: dict, override: dict) -> dict:

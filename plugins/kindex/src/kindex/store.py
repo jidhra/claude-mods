@@ -42,6 +42,7 @@ from .config import Config
 from .schema import (
     ALL_NODE_TYPES,
     CREATE_TABLES,
+    RECALL_CUES_SCHEMA,
     LEGACY_DREAM_DOMAIN_EDGE_PROVENANCE,
     NODE_ID_SUGGESTION_SOURCES,
     EDGE_TYPES,
@@ -52,6 +53,7 @@ from .schema import (
     SESSION_PAUSE_REASON_DUPLICATE_MIGRATION,
     SUGGESTION_IDENTITY_KINDS,
     edit_class_for,
+    validate_storage_node_type,
 )
 
 logger = protect_logger(logging.getLogger(__name__))
@@ -338,6 +340,18 @@ def node_retired(node: dict) -> bool:
 
 #: How long the activity log keeps an entry (days).
 ACTIVITY_RETENTION_DAYS = 365
+
+
+def unconfirmed_digest_directive(node: dict) -> bool:
+    """A directive `kin digest` read from an imported conversation that nobody has
+    confirmed yet (`kin set-state <id> confirmed true`). Such a directive stays
+    out of session context and standing directives: an instruction from an old
+    chat is not a standing instruction to coding agents."""
+    extra = node.get("extra") or {}
+    state = extra.get("current_state") if isinstance(extra, dict) else None
+    return (node.get("prov_activity") == "conversation-digest"
+            and not (isinstance(state, dict) and state.get("confirmed") is True))
+
 
 class Store:
     """SQLite-backed knowledge graph with FTS5 full-text search.
@@ -998,6 +1012,9 @@ class Store:
         if current_version < 15:
             self._migrate_v15()
 
+        if current_version < 16:
+            self._migrate_v16()
+
     def _migrate_v8(self) -> None:
         """Atomically upgrade a version-7 store to the state-resilience schema.
 
@@ -1524,6 +1541,24 @@ class Store:
             c.rollback()
             raise
 
+    def _migrate_v16(self) -> None:
+        """Add an independent, source-versioned offline recall sidecar."""
+        c = self._conn
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            for statement in RECALL_CUES_SCHEMA.split(";"):
+                if statement.strip():
+                    c.execute(statement)
+            for table in ("recall_cue_sets", "recall_cues_fts"):
+                columns = {row["name"] for row in c.execute(f"PRAGMA table_info({table})")}
+                if not self.REQUIRED_COLUMNS[table] <= columns:
+                    raise RuntimeError("v16 migration verification failed: recall cue columns")
+            c.execute("UPDATE meta SET value = '16' WHERE key = 'schema_version'")
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+
     # Columns each table must carry for the code that queries it to work.
     # Checked by `kin doctor`, which is the only place that catches the failure
     # class v10 repairs: a table that exists with the right name and the wrong
@@ -1545,6 +1580,10 @@ class Store:
             "node_a", "node_b", "context", "strength",
             "events", "last_event", "last_decay",
         },
+        "recall_cue_sets": {
+            "source_id", "source_hash", "generator_version", "generated_at", "cues_json",
+        },
+        "recall_cues_fts": {"source_id", "text"},
     }
 
     def repair_schema_drift(self) -> dict[str, set[str]]:
@@ -1981,6 +2020,7 @@ class Store:
         referent: dict | None = None,
         asserted_at: str | None = None,
         true_of: str | None = None,
+        queue_embedding: bool = True,
     ) -> str:
         """Insert a node. Returns its ID.
 
@@ -1990,6 +2030,7 @@ class Store:
         when a binding is supplied, and ``true_of`` defaults to ``asserted_at``.
         The store performs no file IO — digests are computed by callers.
         """
+        validate_storage_node_type(node_type)
         if standing not in STANDINGS:
             raise ValueError(f"Unknown standing: {standing!r}")
         # Merge user-supplied tags into domains (supplement, never replace)
@@ -2077,11 +2118,14 @@ class Store:
 
         # Queue for vector embedding — deferred to the daemon so a slow
         # embedding provider never stalls the add hot path (best-effort).
-        try:
-            from .vectors import enqueue_embedding
-            enqueue_embedding(self, nid)
-        except Exception:
-            pass  # vectors not installed — node still created
+        # A caller adding many nodes queues them together (queue_embedding=False,
+        # then vectors.enqueue_embeddings): one queue write instead of one per node.
+        if queue_embedding:
+            try:
+                from .vectors import enqueue_embedding
+                enqueue_embedding(self, nid)
+            except Exception:
+                pass  # vectors not installed — node still created
 
         return nid
 
@@ -2113,6 +2157,20 @@ class Store:
             return None
         row = self.conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
         return None if row is None else self._row_to_dict(row)
+
+    def peek_nodes(self, node_ids: list[str]) -> dict[str, dict]:
+        """Batch ID hydration with peek_node semantics and no access writes."""
+        ids = list(dict.fromkeys(node_id for node_id in node_ids if node_id))
+        nodes: dict[str, dict] = {}
+        # Stay below SQLite's variable limit even on older supported builds.
+        for first in range(0, len(ids), 500):
+            page = ids[first:first + 500]
+            placeholders = ",".join("?" for _ in page)
+            for row in self.conn.execute(
+                f"SELECT * FROM nodes WHERE id IN ({placeholders})", page
+            ):
+                nodes[row["id"]] = self._row_to_dict(row)
+        return nodes
 
     def get_node_domains(self, node_id: str) -> list[str]:
         """Read a node's domains/tags without touching last_accessed (non-mutating).
@@ -2343,7 +2401,7 @@ class Store:
         aka: list[str] | None = None,
         expires: str | None = None,
     ) -> dict:
-        """Policy-aware node edit. Routes through update_node (UPDATE only).
+        """Policy-aware node edit with one transaction for changes and audit.
 
         - editable types: all fields allowed
         - additive types: only append + expires (replacement -> supersede_node)
@@ -2352,8 +2410,9 @@ class Store:
         diffs to the activity log. Reserved extra keys are never altered.
         Returns the updated node dict.
         """
-        node = self.get_node(node_id)
-        if node is None:
+        conn = self.conn
+        # Preserve unknown-id precedence without get_node's access-time commit.
+        if conn.execute("SELECT 1 FROM nodes WHERE id = ?", (node_id,)).fetchone() is None:
             raise KeyError(f"No node with id '{node_id}'")
 
         provided = {
@@ -2366,122 +2425,156 @@ class Store:
         if not provided:
             raise ValueError("edit_node requires at least one field to change")
 
-        node_type = node.get("type", "concept")
-        cls = edit_class_for(node_type, policy_overrides)
-        if cls == "managed":
-            raise EditPolicyError(
-                f"Node type '{node_type}' is managed — edit is not allowed; "
-                f"use the dedicated task/session/coordination tools"
-            )
-        if cls == "additive":
-            disallowed = sorted(set(provided) - {"append", "expires"})
-            if disallowed:
+        # Only roll back a transaction this operation successfully opened.
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"No node with id '{node_id}'")
+            node = self._row_to_dict(row)
+            # Match atomic_extra_update's tolerant metadata reader. Only an
+            # expiry change writes extra; unrelated metadata is preserved.
+            try:
+                extra = json.loads(row["extra"] or "{}")
+            except (json.JSONDecodeError, TypeError):
+                extra = {}
+            if not isinstance(extra, dict):
+                extra = {}
+            node["extra"] = extra
+
+            node_type = node.get("type", "concept")
+            cls = edit_class_for(node_type, policy_overrides)
+            if cls == "managed":
                 raise EditPolicyError(
-                    f"Node type '{node_type}' is additive — only append and "
-                    f"expires are allowed (got: {', '.join(disallowed)}); "
-                    f"use supersede to replace it"
+                    f"Node type '{node_type}' is managed — edit is not allowed; "
+                    f"use the dedicated task/session/coordination tools"
+                )
+            if cls == "additive":
+                disallowed = sorted(set(provided) - {"append", "expires"})
+                if disallowed:
+                    raise EditPolicyError(
+                        f"Node type '{node_type}' is additive — only append and "
+                        f"expires are allowed (got: {', '.join(disallowed)}); "
+                        f"use supersede to replace it"
+                    )
+
+            self._check_mutable_status(node, force)
+            self._check_lock(node, actor, force)
+            if expires is not None:
+                _validate_expires(expires)
+
+            updates: dict[str, Any] = {}
+            diffs: dict[str, dict] = {}
+
+            old_title = node.get("title") or ""
+            new_title = old_title
+            if title is not None and title != old_title:
+                updates["title"] = title
+                diffs["title"] = {"old": _trunc(old_title), "new": _trunc(title)}
+                new_title = title
+
+            old_content = node.get("content") or ""
+            new_content = content if content is not None else old_content
+            if append:
+                stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+                header = f"[addendum {stamp} {actor}]" if actor else f"[addendum {stamp}]"
+                prefix = f"{new_content}\n\n" if new_content else ""
+                new_content = f"{prefix}{header}\n{append}"
+            if new_content != old_content:
+                updates["content"] = new_content
+                diffs["content"] = {"old": _trunc(old_content), "new": _trunc(new_content)}
+
+            if intent is not None and intent != (node.get("intent") or ""):
+                updates["intent"] = intent
+                diffs["intent"] = {"old": _trunc(node.get("intent") or ""),
+                                   "new": _trunc(intent)}
+
+            if aka is not None:
+                old_aka = list(node.get("aka") or [])
+                if list(aka) != old_aka:
+                    updates["aka"] = list(aka)
+                    diffs["aka"] = {"old": _trunc(old_aka), "new": _trunc(list(aka))}
+
+            if "title" in updates and old_title:
+                # A rename keeps the old title reachable: preserve it as an alias
+                # so title-keyed dedup (session capture, inbox ingest, dream_deep
+                # idempotency) still matches via get_node_by_title's AKA path.
+                base_aka = list(updates.get("aka", node.get("aka") or []))
+                lowered = {a.lower() for a in base_aka}
+                if (old_title.lower() != new_title.lower()
+                        and old_title.lower() not in lowered):
+                    preserved = base_aka + [old_title]
+                    updates["aka"] = preserved
+                    diffs["aka"] = {"old": _trunc(list(node.get("aka") or [])),
+                                    "new": _trunc(preserved)}
+
+            if add_tags or remove_tags:
+                old_domains = list(node.get("domains") or [])
+                removed = set(remove_tags or [])
+                new_domains = [d for d in old_domains if d not in removed]
+                for t in add_tags or []:
+                    if t not in new_domains:
+                        new_domains.append(t)
+                if new_domains != old_domains:
+                    updates["domains"] = new_domains
+                    diffs["tags"] = {"old": _trunc(old_domains), "new": _trunc(new_domains)}
+
+            if expires is not None and expires != extra.get("expires"):
+                diffs["expires"] = {"old": extra.get("expires"), "new": expires}
+                extra["expires"] = expires
+                updates["extra"] = extra
+
+            # Direct edits count as access, as the former get_node path did.
+            # Keep that bookkeeping in the edit transaction so failure cannot
+            # commit it separately or introduce a write after the edit commits.
+            if (not self.read_only
+                    and (row["last_accessed"] or "") < _minutes_ago(_ACCESS_WRITE_MINUTES)):
+                conn.execute(
+                    "UPDATE nodes SET last_accessed = ? WHERE id = ?",
+                    (_now(), node_id),
                 )
 
-        self._check_mutable_status(node, force)
-        self._check_lock(node, actor, force)
-        if expires is not None:
-            _validate_expires(expires)
+            if updates:
+                # Same redaction/serialization as update_node, without its
+                # independent commit or best-effort activity logging.
+                values = {}
+                for key, value in updates.items():
+                    value = redact(value)
+                    if isinstance(value, (list, dict)):
+                        value = _jdumps(value)
+                    values[key] = value
+                values["updated_at"] = _now()
+                sets = ", ".join(f"{key} = ?" for key in values)
+                conn.execute(
+                    f"UPDATE nodes SET {sets} WHERE id = ?",
+                    [*values.values(), node_id],
+                )
+                self._log_in_transaction(
+                    conn, "edit_node", node_id, updates.get("title", old_title),
+                    actor or "", {"diffs": diffs, "type": node_type},
+                )
+            row = conn.execute(
+                "SELECT * FROM nodes WHERE id = ?", (node_id,)
+            ).fetchone()
+            result = self._row_to_dict(row)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
 
-        updates: dict[str, Any] = {}
-        diffs: dict[str, dict] = {}
+        if "title" in updates or "content" in updates:
+            # Refresh is deferred until the edit and its required audit row
+            # commit. A queue failure degrades refresh, not the durable edit.
+            try:
+                from .vectors import enqueue_embedding
+                queued = enqueue_embedding(self, node_id)
+            except Exception:
+                logger.warning("Could not queue embedding refresh for node %s", node_id)
+            else:
+                if not queued:
+                    logger.warning("Could not queue embedding refresh for node %s", node_id)
 
-        old_title = node.get("title") or ""
-        new_title = old_title
-        if title is not None and title != old_title:
-            updates["title"] = title
-            diffs["title"] = {"old": _trunc(old_title), "new": _trunc(title)}
-            new_title = title
-
-        old_content = node.get("content") or ""
-        new_content = content if content is not None else old_content
-        if append:
-            stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-            header = f"[addendum {stamp} {actor}]" if actor else f"[addendum {stamp}]"
-            prefix = f"{new_content}\n\n" if new_content else ""
-            new_content = f"{prefix}{header}\n{append}"
-        if new_content != old_content:
-            updates["content"] = new_content
-            diffs["content"] = {"old": _trunc(old_content), "new": _trunc(new_content)}
-
-        if intent is not None and intent != (node.get("intent") or ""):
-            updates["intent"] = intent
-            diffs["intent"] = {"old": _trunc(node.get("intent") or ""),
-                               "new": _trunc(intent)}
-
-        if aka is not None:
-            old_aka = list(node.get("aka") or [])
-            if list(aka) != old_aka:
-                updates["aka"] = list(aka)
-                diffs["aka"] = {"old": _trunc(old_aka), "new": _trunc(list(aka))}
-
-        if "title" in updates and old_title:
-            # A rename keeps the old title reachable: preserve it as an alias
-            # so title-keyed dedup (session capture, inbox ingest, dream_deep
-            # idempotency) still matches via get_node_by_title's AKA path.
-            base_aka = list(updates.get("aka", node.get("aka") or []))
-            lowered = {a.lower() for a in base_aka}
-            if (old_title.lower() != new_title.lower()
-                    and old_title.lower() not in lowered):
-                preserved = base_aka + [old_title]
-                updates["aka"] = preserved
-                diffs["aka"] = {"old": _trunc(list(node.get("aka") or [])),
-                                "new": _trunc(preserved)}
-
-        if add_tags or remove_tags:
-            old_domains = list(node.get("domains") or [])
-            removed = set(remove_tags or [])
-            new_domains = [d for d in old_domains if d not in removed]
-            for t in add_tags or []:
-                if t not in new_domains:
-                    new_domains.append(t)
-            if new_domains != old_domains:
-                updates["domains"] = new_domains
-                diffs["tags"] = {"old": _trunc(old_domains), "new": _trunc(new_domains)}
-
-        exp_diff: dict[str, Any] = {}
-        if expires is not None:
-            # The expires merge must not write the extra column from the
-            # pre-check snapshot: a lock (or any extra key) committed by a
-            # concurrent agent between get_node above and the write would be
-            # silently erased. Route it through atomic_extra_update and
-            # re-check the lock against the fresh in-transaction state —
-            # LockHeldError raised here propagates and rolls back.
-            def _set_expires(fresh: dict) -> None:
-                self._check_lock({"id": node_id, "extra": fresh}, actor, force)
-                old_expires = fresh.get("expires")
-                if expires != old_expires:
-                    fresh["expires"] = expires
-                    exp_diff["old"] = old_expires
-                    exp_diff["new"] = expires
-
-            self.atomic_extra_update(node_id, _set_expires)
-            if exp_diff:
-                diffs["expires"] = {"old": exp_diff["old"],
-                                    "new": exp_diff["new"]}
-
-        if updates:
-            # _log_activity=False: edit_node writes its own (richer) entry
-            # below — without it every edit appears twice in the changelog.
-            self.update_node(node_id, _log_activity=False, **updates)
-        if updates or exp_diff:
-            self._log("edit_node", node_id, updates.get("title", old_title),
-                      actor or "", {"diffs": diffs, "type": node_type})
-            if "title" in updates or "content" in updates:
-                # Queue re-embedding — deferred to the daemon so a slow
-                # embedding provider never stalls the edit hot path
-                # (best-effort, like add_node).
-                try:
-                    from .vectors import enqueue_embedding
-                    enqueue_embedding(self, node_id)
-                except Exception:
-                    pass  # vectors not installed — edit persisted
-
-        return self.get_node(node_id)
+        return result
 
     def supersede_node(
         self,
@@ -2508,6 +2601,7 @@ class Store:
         if node is None:
             raise KeyError(f"No node with id '{node_id}'")
         node_type = node.get("type", "concept")
+        validate_storage_node_type(node_type)
         cls = edit_class_for(node_type, policy_overrides)
         if cls == "managed":
             raise EditPolicyError(
@@ -2541,10 +2635,11 @@ class Store:
             # must see the first's status flip and abort instead of
             # creating a competing successor.
             row = conn.execute(
-                "SELECT status, extra FROM nodes WHERE id = ?", (node_id,)
+                "SELECT type, status, extra FROM nodes WHERE id = ?", (node_id,)
             ).fetchone()
             if row is None:
                 raise KeyError(f"No node with id '{node_id}'")
+            validate_storage_node_type(row["type"])
             try:
                 cur_extra = json.loads(row["extra"] or "{}")
             except (json.JSONDecodeError, TypeError):
@@ -2887,7 +2982,7 @@ class Store:
     # ── Automatic-capture candidate state ──────────────────────────────
 
     @staticmethod
-    def _candidate_to_dict(row: sqlite3.Row | dict) -> dict:
+    def _candidate_to_dict(row: sqlite3.Row | dict, *, strict: bool = False) -> dict:
         candidate = dict(row)
         for key in ("domains", "connections", "conflict_ids", "conflict_codes"):
             value = candidate.get(key)
@@ -2895,8 +2990,17 @@ class Store:
                 try:
                     candidate[key] = json.loads(value)
                 except (json.JSONDecodeError, TypeError):
+                    if strict:
+                        raise ValueError("Malformed candidate review data") from None
                     candidate[key] = []
         return candidate
+
+    @staticmethod
+    def _candidate_payload_digest(candidate: dict) -> str:
+        """Commit exactly the canonical payload staged for review."""
+        payload = {key: candidate[key] for key in
+                   ("title", "content", "node_type", "domains", "connections")}
+        return hashlib.sha256(_canonical_dumps(payload).encode("utf-8")).hexdigest()
 
     @staticmethod
     def _canonical_connections(connections: list[dict] | None) -> list[dict]:
@@ -3016,9 +3120,7 @@ class Store:
             "domains": clean_domains,
             "connections": clean_connections,
         }
-        payload_digest = hashlib.sha256(
-            _canonical_dumps(payload).encode("utf-8")
-        ).hexdigest()
+        payload_digest = self._candidate_payload_digest(payload)
         candidate_id = _uuid()
 
         conn = self.conn
@@ -3100,11 +3202,16 @@ class Store:
             ).fetchall()
         return [self._candidate_to_dict(row) for row in rows]
 
-    def get_capture_candidate(self, candidate_id: str) -> dict | None:
+    def get_capture_candidate(self, candidate_id: str, *, strict: bool = False) -> dict | None:
         row = self.conn.execute(
             "SELECT * FROM capture_candidates WHERE id = ?", (candidate_id,)
         ).fetchone()
-        return self._candidate_to_dict(row) if row is not None else None
+        return self._candidate_to_dict(row, strict=strict) if row is not None else None
+
+    @staticmethod
+    def _candidate_review_state(candidate: dict) -> dict:
+        return {key: candidate.get(key) for key in
+                ("id", "payload_digest", "status", "updated_at", "expires_at")}
 
     @staticmethod
     def _node_review_state(row: sqlite3.Row | dict) -> dict:
@@ -3186,10 +3293,7 @@ class Store:
                     contradiction_rows[edge["id"]] = dict(edge)
 
         subject = {
-            "candidate": {
-                key: candidate.get(key)
-                for key in ("id", "payload_digest", "status", "updated_at", "expires_at")
-            },
+            "candidate": self._candidate_review_state(candidate),
             "same_title_nodes": [
                 self._node_review_state(row)
                 for row in sorted(same_title, key=lambda item: item["id"])
@@ -3276,6 +3380,7 @@ class Store:
                 raise CandidateStateError(f"Candidate is already terminal: {status}")
             if parse_rfc3339(candidate["expires_at"], field="expires_at") <= evaluation_time:
                 raise CandidateStateError("Candidate is expired")
+            validate_storage_node_type(candidate.get("node_type"))
 
             current_token = self._candidate_review_token_locked(conn, row)
             if not hmac.compare_digest(review_token.strip(), current_token):
@@ -3840,7 +3945,9 @@ class Store:
 
     def fts_search(self, query: str, limit: int = 20,
                    include_archived: bool = False,
-                   candidate_filter: Callable[[dict], bool] | None = None) -> list[dict]:
+                   candidate_filter: Callable[[dict], bool] | None = None,
+                   private_query_diagnostics: bool = False,
+                   query_diagnostics: dict | None = None) -> list[dict]:
         """Full-text search using FTS5 BM25 ranking.
 
         Archived and superseded nodes are fenced from default results;
@@ -3885,9 +3992,14 @@ class Store:
             # broken FTS index announces itself rather than silently
             # returning plausible wrong results (R5.1/I4).
             import sys
-            print(f"Warning: FTS search degraded to LIKE fallback for "
-                  f"query {fts_query!r} (fence: {fts_fence})",
-                  file=sys.stderr)
+            if query_diagnostics is not None:
+                query_diagnostics["fts_degraded"] = True
+            if private_query_diagnostics:
+                print("Warning: FTS search degraded to LIKE fallback", file=sys.stderr)
+            else:
+                print(f"Warning: FTS search degraded to LIKE fallback for "
+                      f"query {fts_query!r} (fence: {fts_fence})",
+                      file=sys.stderr)
 
         if candidate_filter is None:
             try:
@@ -4549,7 +4661,8 @@ class Store:
         constraints = self.active_constraints(trigger)
         checkpoints = self.active_checkpoints(trigger)
         watches = self.active_watches()
-        directives = self.all_nodes(node_type="directive", status="active")
+        directives = [d for d in self.all_nodes(node_type="directive", status="active")
+                      if not unconfirmed_digest_directive(d)]
 
         if owner:
             watches = [w for w in watches if (w.get("extra") or {}).get("owner") == owner]
@@ -4836,7 +4949,7 @@ class Store:
 
     def snooze_reminder(
         self, reminder_id: str, snooze_until: str, increment_count: bool = True,
-        *, automatic: bool = False,
+        *, automatic: bool = False, expect_streak: int | None = None,
     ) -> bool:
         """Snooze notifications; only a deliberate snooze defers action freshness.
 
@@ -4844,12 +4957,19 @@ class Store:
         snooze on the first automatic retry rather than guessing its origin.
         Returns whether a row was snoozed. Automatic retries only claim fired
         rows; completion/cancellation and manual snoozes win if committed first.
+        ``expect_streak`` is the auto-snooze streak the caller sized
+        ``snooze_until`` from; if another snooze has moved it since, this one
+        is skipped and the next sweep sizes it afresh.
         """
         conn = self.conn
         conn.execute("BEGIN IMMEDIATE")
         try:
             r = self.get_reminder(reminder_id)
             if not r or (automatic and r["status"] != "fired"):
+                conn.rollback()
+                return False
+            if (expect_streak is not None and
+                    (r.get("extra") or {}).get("auto_snooze_streak", 0) != expect_streak):
                 conn.rollback()
                 return False
             fields: dict[str, Any] = {
@@ -4859,8 +4979,12 @@ class Store:
             extra = dict(r.get("extra") or {})
             if automatic:
                 extra.setdefault("action_snooze_until", r.get("snooze_until"))
+                extra["auto_snooze_streak"] = extra.get("auto_snooze_streak", 0) + 1
             else:
                 extra["action_snooze_until"] = snooze_until
+                # A deliberate snooze means the user has seen it: the next
+                # automatic snooze starts the backoff over.
+                extra.pop("auto_snooze_streak", None)
             fields["extra"] = extra
             if increment_count:
                 fields["snooze_count"] = r.get("snooze_count", 0) + 1
@@ -4874,21 +4998,57 @@ class Store:
 
     def update_reminder_action(
         self, reminder_id: str, *, status: str, result: str, executed_at: str,
-    ) -> None:
-        """Update action fields without losing a concurrent snooze's deadline."""
+        expected_occurrence: str | None = None,
+        expected_claim: str | None = None,
+    ) -> bool:
+        """Record a result; return whether it still belongs to the current claim."""
         conn = self.conn
         conn.execute("BEGIN IMMEDIATE")
         try:
             r = self.get_reminder(reminder_id)
             if not r:
                 conn.rollback()
-                return
+                return False
             extra = dict(r.get("extra") or {})
+            occurrence_changed = expected_occurrence is not None and r.get("next_due") != expected_occurrence
+            claim_changed = expected_claim is not None and extra.get("action_claim_id") != expected_claim
+            if occurrence_changed or claim_changed:
+                extra["last_action_delivery"] = {
+                    "occurrence": expected_occurrence, "status": status,
+                    "result": result, "attempted_at": executed_at, "claim_id": expected_claim,
+                }
+                if (not claim_changed and extra.get("action_status") == "running"
+                        and extra.get("action_attempt_occurrence") == expected_occurrence):
+                    extra["action_status"] = "pending"
+                    extra.pop("action_attempts", None)
+                    extra.pop("action_attempt_occurrence", None)
+                self.update_reminder(reminder_id, extra=extra)
+                return False
             extra.update(action_status=status, action_result=result,
                          action_executed_at=executed_at)
             self.update_reminder(reminder_id, extra=extra)
+            return True
         except BaseException:
             conn.rollback()
+            raise
+
+    def update_reminder_notification(self, reminder_id: str, *, results: list[dict],
+                                     expected_occurrence: str | None = None) -> bool:
+        """Keep delivery evidence without overwriting concurrent action or snooze state."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            reminder = self.get_reminder(reminder_id)
+            if (reminder is None or reminder.get("status") in ("cancelled", "completed")
+                    or (expected_occurrence is not None and reminder.get("next_due") != expected_occurrence)):
+                self.conn.rollback()
+                return False
+            extra = dict(reminder.get("extra") or {})
+            extra["notification_results"] = results
+            extra["notification_attempted_at"] = _now()
+            self.update_reminder(reminder_id, extra=extra)
+            return True
+        except BaseException:
+            self.conn.rollback()
             raise
 
     def complete_reminder(self, reminder_id: str) -> None:
@@ -4896,7 +5056,8 @@ class Store:
         self.update_reminder(reminder_id, status="completed")
         self._log("complete_reminder", reminder_id)
 
-    def settle_reminder(self, reminder_id: str, status: str, **fields) -> bool:
+    def settle_reminder(self, reminder_id: str, status: str, *,
+                        expected_occurrence: str | None = None, **fields) -> bool:
         """Set a sweep outcome unless the reminder was closed meanwhile.
 
         A reminder cancelled (or completed) while its action ran stays that
@@ -4911,9 +5072,13 @@ class Store:
                 columns.append(f"{key} = ?")
                 values.append(value)
         values.append(reminder_id)
+        occurrence_filter = ""
+        if expected_occurrence is not None:
+            occurrence_filter = " AND next_due = ?"
+            values.append(expected_occurrence)
         cursor = self.conn.execute(
             f"UPDATE reminders SET {', '.join(columns)} "
-            "WHERE id = ? AND status NOT IN ('cancelled', 'completed')",
+            "WHERE id = ? AND status NOT IN ('cancelled', 'completed')" + occurrence_filter,
             values,
         )
         self.conn.commit()

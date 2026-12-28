@@ -50,4 +50,16 @@ git fetch upstream-kindex
 git subtree pull --prefix=plugins/kindex upstream-kindex main --squash
 ```
 
-The plugin calls the `kin` and `kin-mcp` installed on PATH, so upgrade the package to the same version at the same time: `uv tool upgrade kindex`.
+Pull a release tag rather than `main` so the plugin matches a published package. `git subtree` is a separate package on Fedora (`git-subtree`); without it, the same squash pull in plain git (how v0.55.0 was merged on 2026-12-28) is:
+
+```sh
+git fetch --no-tags upstream-kindex refs/tags/vX.Y.Z:refs/remotes/upstream-kindex/vX.Y.Z
+S=$(git rev-parse upstream-kindex/vX.Y.Z^{commit})
+PREV=$(git log --grep='^git-subtree-dir: plugins/kindex' --format=%H -1)
+SQ=$(printf 'Squashed plugins/kindex/ changes\n\ngit-subtree-dir: plugins/kindex\ngit-subtree-split: %s\n' $S | git commit-tree $S^{tree} -p $PREV)
+git merge -Xsubtree=plugins/kindex $SQ
+```
+
+There are no local changes to kindex as of v0.55.0, so `git diff $S^{tree} HEAD:plugins/kindex` should be empty afterwards.
+
+The plugin calls the `kin` and `kin-mcp` installed on PATH, so upgrade the package to the same version at the same time: `uv tool install 'kindex[mcp,reminders]==X.Y.Z'` (it is pinned, so `uv tool upgrade` does nothing). Back up `~/.kindex*/kindex.db` first: schema migrations are one-way.

@@ -4,18 +4,17 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kindex"
-version = "0.48.1"
+version = "0.55.0"
 description = "Every agent is smart inside its own silo. Kindex lets them work together: a local-first knowledge graph and MCP server shared by Claude Code, Codex, Gemini CLI, Antigravity, OpenCode, and Cursor."
 readme = "README.md"
 requires-python = ">=3.10"
-license = "MIT"
+license = "BUSL-1.1"
 authors = [{ name = "Wander" }]
 keywords = ["knowledge-graph", "ai", "context", "claude"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Topic :: Software Development :: Libraries",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
 ]
 dependencies = [
@@ -31,6 +30,7 @@ kinbase = ["rfc8785>=0.1.4", "cryptography>=41"]
 llm = ["anthropic>=0.40"]
 vectors = ["sqlite-vec>=0.1"]
 mcp = ["mcp[cli]>=1.26.0,<2.0"]
+remote = ["mcp[cli]>=1.26.0,<2.0", "pyjwt[crypto]>=2.8"]
 reminders = ["dateparser>=1.1", "cronsim>=2.0"]
 transmogrifier = ["transmogrifier>=0.2.0"]
 # LLM-free deterministic extraction (coreference -> predicate routing ->
@@ -55,6 +55,7 @@ Issues = "https://github.com/wandercom/kindex/issues"
 kin = "kindex.cli:main"
 kin-mcp = "kindex.mcp_server:main"
 kindex-lite = "kindex.mcp_lite:main"
+kindex-remote = "kindex.mcp_remote:main"
 
 [project.entry-points."kindex.adapters"]
 github = "kindex.adapters.github:adapter"

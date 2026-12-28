@@ -89,8 +89,12 @@ kin setup-cursor-hooks
 ```
 
 Antigravity must supply a workspace. For an unregistered directory, launch
-`agy --add-dir "$PWD"`; an empty or ambiguous workspace is diagnosed rather than
-replaced with the hook process's configuration directory.
+`agy --add-dir "$PWD"`; an empty workspace is diagnosed rather than replaced with
+the hook process's configuration directory. When a session has several workspaces
+(`agy --add-dir`), it belongs to the first one in a Git worktree, in the order
+Antigravity reports them, launch directory first. A session with no workspace in a
+Git worktree has no codebase store, so no review runs; the hook still leaves its
+health receipt.
 
 Cursor observes prompt/response events and delivers through supported
 `additional_context` events or one bounded completed-stop `followup_message`.
@@ -174,9 +178,13 @@ review failures. Stale or superseded reviews get terminal discard receipts; thes
 settle only the matching review and do not claim delivery or usefulness. A quiet completed review is valid silence.
 
 MCP calls without an explicit host/session identity remain unattributed. Native
-tool-call records can supply attribution; arbitrary code-wrapper text is not
-interpreted as proof that its embedded calls executed. Missing evidence means
-unverified, not proof that an agent deliberately ignored Kindex.
+tool-call records can supply attribution. A Claude subagent's Kindex calls count
+as its parent session's use; its other work is not parent activity. The newest
+16 subagent transcripts of each recent session are read, 64 in all; older ones
+are skipped rather than making Claude observation unavailable. Arbitrary
+code-wrapper text is not interpreted as proof that its embedded calls executed.
+Missing evidence means unverified, not proof that an agent deliberately ignored
+Kindex.
 
 Cursor CLI activity is observed through its native session metadata, including
 resumed sessions. Cursor IDE discovery and timestamped native tool-use discovery
@@ -286,9 +294,12 @@ Native resume IDs are stored separately for each resolved project data directory
 conversation, and backend, and reused explicitly across tmux process restarts.
 Review prompts travel through stdin, including Antigravity's streaming input.
 Claude emits streaming initialization so its native ID can be checkpointed before
-a turn completes. A native client can emit an ID before saving its conversation;
-if interrupted in that window, an exact resume can still fail. Kindex retains the
-ID and reports the failure without silently creating a replacement session.
+a turn completes. A native client can emit an ID before saving its conversation,
+and Antigravity prunes old conversations, so an exact resume can still fail. A
+failed resume that keeps the same ID is reported and the ID is retained. A provider
+that answers from another valid conversation fails that review with
+`subscription_session_mismatch`, and Kindex retires the stored ID so the next
+admitted review starts a new session instead of failing until the allowance is spent.
 Persisted records are schema-validated, and optional health
 registration failures do not discard a valid review or its native checkpoint.
 Review scratch files are private; each native process has a closed environment
@@ -303,7 +314,7 @@ The tmux process exists only during an active review; Kindex does not keep an id
 reviewer running. Its private `subscription-review/<conversation-hash>-<backend>/active.json`
 under the project data directory contains the exact tmux socket, session name,
 and attach argument list while running. Native conversation state persists after
-that process exits, and the next review resumes its stored native ID.
+that process exits, and the next review resumes its stored native ID if it has one.
 
 Native session identity is checkpointed when the CLI emits its initial session
 ID, before the review finishes. A timeout or interrupted first turn retains that
@@ -365,3 +376,43 @@ snapshot and counts are preserved. Set `sim.backend` to `api`, `antigravity`,
 `codex`, or `claude` to switch back. Set `sim.enabled` to `false` at the same scope
 to disable reviews. Adding Ollama support does not change an existing backend
 selection.
+
+
+## Adaptive cadence and finite controls
+
+Adaptive scheduling is optional and uses the existing bounded review queue. Set
+`sim.adaptive.enabled: true` in trusted user configuration to enable it. Quiet
+results increase intervals after hysteresis; meaningful observations can bring
+reviews forward to the minimum interval. Actual provider failures open a
+store-local cooldown. Missing configuration and exhausted budgets do not count
+as provider failures. No idle timer creates review work.
+
+Controls select the current graph through the usual `--data-dir` or profile flags.
+Choose a conversation or explicitly choose the whole store:
+
+```sh
+kin sim attention --conversation-id SESSION --duration-seconds 600
+kin sim backoff --store --duration-seconds 1800
+kin sim clear-control --conversation-id SESSION
+kin sim control-status --conversation-id SESSION --json
+kin sim ack --conversation-id SESSION --review-id REVIEW
+```
+
+The matching local MCP tools are `sim_attention`, `sim_backoff`,
+`sim_clear_control`, `sim_control_status`, and `sim_ack`. Store-wide mutations
+require `store_scope=true`; otherwise provide `conversation_id`. Durations must
+be positive integer seconds and cannot exceed the configured maximum (24 hours
+by default). Backoff wins over attention and affects only its selected scope.
+Controls never enable a disabled provider or override privacy and budget gates.
+Queued work retains its provider/model selection while live limits may tighten.
+
+Advice expires after 15 minutes by default. Generated, emitted, acknowledged,
+expired, and discarded receipts are distinct. Delivery includes an exact advice
+identity; acknowledge only an emitted review using its conversation and review
+ID. A later user turn is not an acknowledgment. Status exposes timing and receipt
+metadata, never transcript text, goals, provider commands, or credentials.
+
+Busy prompt hooks skip within a bounded lock deadline and report degraded health.
+Cron isolates each profile/project failure; registered projects receive bounded
+queue maintenance without the broader personal-store ingestion scans. A provider
+call already in progress can outlast a pass's soft time budget by its own timeout.

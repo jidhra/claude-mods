@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -31,16 +32,34 @@ def _kin_command_parts(kin_path: str) -> list[str]:
     return [kin_path]
 
 
+_PLUGIN_ROOT_VAR = "${CLAUDE_PLUGIN_ROOT}"
+
+
+def _shell_word(part: str) -> str:
+    """Quote one word for the hook script, leaving ${CLAUDE_PLUGIN_ROOT} expandable.
+
+    The packaged plugin's kin path starts with the variable; single-quoting it
+    hands bash the literal text, which resolves relative to the session's cwd.
+    """
+    if part.startswith(_PLUGIN_ROOT_VAR):
+        return f'"{_PLUGIN_ROOT_VAR}"' + shlex.quote(part[len(_PLUGIN_ROOT_VAR):])
+    return shlex.quote(part)
+
+
+def _kin_shell_command(kin_path: str, args: list[str]) -> str:
+    return " ".join(_shell_word(part) for part in [*_kin_command_parts(kin_path), *args])
+
+
 def _kin_hook_command(kin_path: str, args: list[str]) -> str:
     """Build a hook command that loads shell exports before running kin."""
-    command = " ".join(shlex.quote(part) for part in [*_kin_command_parts(kin_path), *args])
+    command = _kin_shell_command(kin_path, args)
     script = f"source ~/.profile >/dev/null 2>&1 || true; exec {command}"
     return f"/bin/bash -lc {shlex.quote(script)}"
 
 
 def _kin_stop_hook_command(kin_path: str, args: list[str]) -> str:
     """Build a Claude Stop hook command that avoids stop-hook recursion."""
-    command = " ".join(shlex.quote(part) for part in [*_kin_command_parts(kin_path), *args])
+    command = _kin_shell_command(kin_path, args)
     active_check = (
         "import json,sys; "
         "raw=sys.stdin.read(); "
@@ -75,6 +94,13 @@ def install_claude_hooks(config: "Config", dry_run: bool = False, *,
     return install(config, mode=mode, dry_run=dry_run)
 
 
+# Codex runs a new or changed hook only after the user trusts it: the
+# interactive CLI offers a review at startup, and /hooks reviews at any time.
+# An untrusted hook does not run. Kindex cannot read the trust state.
+CODEX_TRUST_NOTICE = ("Codex runs new or changed hooks only after you trust them: "
+                      "review the Kindex hooks when Codex asks at startup, or open /hooks. "
+                      "Until then Codex does not run them.")
+
 # Every command line a Kindex Codex hook has been installed with. Ownership is
 # the exact command, never a word in it: a handler that merely mentions
 # "kindex" (or shares an entry with a Kindex handler) is someone else's.
@@ -100,7 +126,7 @@ def _codex_record_path(config: "Config") -> Path:
 
 def _read_codex_record(config: "Config") -> CodexHookRecord:
     try:
-        return CodexHookRecord.model_validate_json(_codex_record_path(config).read_text())
+        return CodexHookRecord.model_validate_json(_codex_record_path(config).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return CodexHookRecord()
 
@@ -173,7 +199,7 @@ def _write_codex_hooks(hooks_path: Path, data: dict) -> None:
         backup = hooks_path.with_name(f"hooks.kindex-backup-{digest}.json")
         if not backup.exists():
             shutil.copy2(hooks_path, backup)
-    hooks_path.write_text(json.dumps(data, indent=2) + "\n")
+    hooks_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
 def install_codex_hooks(config: "Config", dry_run: bool = False) -> list[str]:
@@ -187,7 +213,7 @@ def install_codex_hooks(config: "Config", dry_run: bool = False) -> list[str]:
 
     hooks_path = config.codex_path / "hooks.json"
     actions = []
-    data = json.loads(hooks_path.read_text()) if hooks_path.exists() else {}
+    data = json.loads(hooks_path.read_text(encoding="utf-8")) if hooks_path.exists() else {}
     hooks = data.setdefault("hooks", {})
     kin_path = _find_kin_path()
     record = _read_codex_record(config)
@@ -215,11 +241,13 @@ def install_codex_hooks(config: "Config", dry_run: bool = False) -> list[str]:
         return actions
     if dry_run:
         actions.append(f"Would write {hooks_path}")
+        actions.append(CODEX_TRUST_NOTICE)
         return actions
     _write_codex_hooks(hooks_path, data)
     _codex_record_path(config).write_text(
-        CodexHookRecord(commands=sorted(set(record.commands) | set(installed))).model_dump_json())
+        CodexHookRecord(commands=sorted(set(record.commands) | set(installed))).model_dump_json(), encoding="utf-8")
     actions.append(f"Wrote {hooks_path}")
+    actions.append(CODEX_TRUST_NOTICE)
     return actions
 
 
@@ -231,7 +259,7 @@ def uninstall_codex_hooks(config: "Config", dry_run: bool = False) -> list[str]:
     if not hooks_path.exists():
         return ["No Codex hooks.json found"]
 
-    data = json.loads(hooks_path.read_text())
+    data = json.loads(hooks_path.read_text(encoding="utf-8"))
     hooks = data.get("hooks", {})
     owned = _codex_owned_commands(_find_kin_path(), _read_codex_record(config))
     scoped = {"hooks": {event: hooks.get(event, [])
@@ -266,7 +294,7 @@ def install_codex_mcp(config: "Config", dry_run: bool = False) -> list[str]:
     config_path = config.codex_path / "config.toml"
     actions = []
 
-    existing = config_path.read_text() if config_path.exists() else ""
+    existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
 
     if "[mcp_servers.kindex]" in existing:
         actions.append("Codex MCP server already installed")
@@ -282,7 +310,7 @@ def install_codex_mcp(config: "Config", dry_run: bool = False) -> list[str]:
     config_path.parent.mkdir(parents=True, exist_ok=True)
     prefix = existing.rstrip()
     content = f"{prefix}\n\n{block}" if prefix else block
-    config_path.write_text(content)
+    config_path.write_text(content, encoding="utf-8")
     actions.append(f"Added Codex MCP server: kindex -> kin-mcp")
     actions.append(f"Wrote {config_path}")
     return actions
@@ -296,7 +324,7 @@ def uninstall_codex_mcp(config: "Config", dry_run: bool = False) -> list[str]:
     if not config_path.exists():
         return ["No Codex config.toml found"]
 
-    text = config_path.read_text()
+    text = config_path.read_text(encoding="utf-8")
     lines = text.splitlines()
     out: list[str] = []
     removed = False
@@ -318,7 +346,7 @@ def uninstall_codex_mcp(config: "Config", dry_run: bool = False) -> list[str]:
     if dry_run:
         actions.append(f"Would remove Codex MCP server from {config_path}")
     else:
-        config_path.write_text("\n".join(out).rstrip() + "\n")
+        config_path.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
         actions.append(f"Removed Codex MCP server from {config_path}")
 
     return actions
@@ -330,7 +358,7 @@ def install_gemini_mcp(config: "Config", dry_run: bool = False) -> list[str]:
     actions = []
 
     if settings_path.exists():
-        data = json.loads(settings_path.read_text())
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
     else:
         data = {}
 
@@ -346,7 +374,7 @@ def install_gemini_mcp(config: "Config", dry_run: bool = False) -> list[str]:
         return actions
 
     settings_path.parent.mkdir(parents=True, exist_ok=True)
-    settings_path.write_text(json.dumps(data, indent=2) + "\n")
+    settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     actions.append("Added Gemini MCP server: kindex -> kin-mcp")
     actions.append(f"Wrote {settings_path}")
     return actions
@@ -359,7 +387,7 @@ def uninstall_gemini_mcp(config: "Config", dry_run: bool = False) -> list[str]:
     if not settings_path.exists():
         return ["No Gemini settings.json found"]
 
-    data = json.loads(settings_path.read_text())
+    data = json.loads(settings_path.read_text(encoding="utf-8"))
     mcp_servers = data.get("mcpServers", {})
 
     if "kindex" not in mcp_servers:
@@ -374,13 +402,13 @@ def uninstall_gemini_mcp(config: "Config", dry_run: bool = False) -> list[str]:
     else:
         data.pop("mcpServers", None)
 
-    settings_path.write_text(json.dumps(data, indent=2) + "\n")
+    settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return [f"Removed Gemini MCP server from {settings_path}"]
 
 
 def _read_json_object(path: Path) -> dict[str, Any]:
     if path.exists():
-        content = path.read_text().strip()
+        content = path.read_text(encoding="utf-8").strip()
         if not content:
             return {}
         try:
@@ -427,7 +455,10 @@ def install_antigravity_mcp(config: "Config", dry_run: bool = False) -> list[str
             actions.append(f"Would add Antigravity MCP server to {settings_path}")
             continue
         settings_path.parent.mkdir(parents=True, exist_ok=True)
-        settings_path.write_text(json.dumps(data, indent=2) + "\n")
+        if settings_path.is_symlink() and not settings_path.exists():
+            settings_path.unlink()  # A dangling link points at nothing worth keeping.
+            actions.append(f"Replaced dangling symlink at {settings_path}")
+        settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         actions.append(f"Added {label} MCP server: kindex -> kin-mcp")
         actions.append(f"Wrote {settings_path}")
 
@@ -454,7 +485,7 @@ def uninstall_antigravity_mcp(config: "Config", dry_run: bool = False) -> list[s
             data["mcpServers"] = mcp_servers
         else:
             data.pop("mcpServers", None)
-        settings_path.write_text(json.dumps(data, indent=2) + "\n")
+        settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         actions.append(f"Removed {label} MCP server from {settings_path}")
     return actions
 
@@ -534,7 +565,7 @@ def install_antigravity_hooks(config: "Config", dry_run: bool = False) -> list[s
         return actions
 
     hooks_path.parent.mkdir(parents=True, exist_ok=True)
-    hooks_path.write_text(json.dumps(data, indent=2) + "\n")
+    hooks_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     actions.append(f"Wrote {hooks_path}")
     return actions
 
@@ -550,7 +581,7 @@ def uninstall_antigravity_hooks(config: "Config", dry_run: bool = False) -> list
     if dry_run:
         return [f"Would remove Antigravity Kindex hooks from {hooks_path}"]
     data.pop("kindex", None)
-    hooks_path.write_text(json.dumps(data, indent=2) + "\n")
+    hooks_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return [f"Removed Antigravity Kindex hooks from {hooks_path}"]
 
 
@@ -560,7 +591,7 @@ def install_opencode_mcp(config: "Config", dry_run: bool = False) -> list[str]:
     actions = []
 
     if settings_path.exists():
-        data = json.loads(settings_path.read_text())
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
     else:
         data = {"$schema": "https://opencode.ai/config.json"}
 
@@ -580,7 +611,7 @@ def install_opencode_mcp(config: "Config", dry_run: bool = False) -> list[str]:
         return actions
 
     settings_path.parent.mkdir(parents=True, exist_ok=True)
-    settings_path.write_text(json.dumps(data, indent=2) + "\n")
+    settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     actions.append("Added OpenCode MCP server: kindex -> kin-mcp")
     actions.append(f"Wrote {settings_path}")
     return actions
@@ -593,7 +624,7 @@ def uninstall_opencode_mcp(config: "Config", dry_run: bool = False) -> list[str]
     if not settings_path.exists():
         return ["No OpenCode opencode.json found"]
 
-    data = json.loads(settings_path.read_text())
+    data = json.loads(settings_path.read_text(encoding="utf-8"))
     mcp = data.get("mcp", {})
 
     if "kindex" not in mcp:
@@ -608,8 +639,74 @@ def uninstall_opencode_mcp(config: "Config", dry_run: bool = False) -> list[str]
     else:
         data.pop("mcp", None)
 
-    settings_path.write_text(json.dumps(data, indent=2) + "\n")
+    settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return [f"Removed OpenCode MCP server from {settings_path}"]
+
+
+def install_muse_mcp(config: "Config", dry_run: bool = False) -> list[str]:
+    """Install Kindex MCP server config into Muse's ~/.config/muse/settings.json.
+
+    Muse reads user MCP servers from the camelCase ``mcpServers`` key. If the
+    legacy ``mcp_servers`` key is also present, Muse drops the whole MCP member,
+    so Kindex refuses to write rather than add a server Muse would ignore.
+    ``mode: optional`` keeps a Kindex startup failure from blocking Muse. Muse
+    passes MCP children a small env allowlist, so the command is the absolute
+    ``kin-mcp`` path when it can be resolved.
+    """
+    settings_path = config.muse_path / "settings.json"
+    data = _read_json_object(settings_path)
+
+    if "mcp_servers" in data:
+        return [f"Refusing: {settings_path} has a legacy mcp_servers key; "
+                "Muse ignores all MCP servers while it is present. Merge it into mcpServers first."]
+
+    mcp_servers = data.setdefault("mcpServers", {})
+    if "kindex" in mcp_servers:
+        return ["Muse MCP server already installed"]
+
+    command = shutil.which("kin-mcp") or "kin-mcp"
+    mcp_servers["kindex"] = {
+        "type": "stdio",
+        "command": command,
+        "args": [],
+        "mode": "optional",
+    }
+
+    if dry_run:
+        return [
+            f"Would add Muse MCP server to {settings_path}",
+            f'Would configure: mcpServers.kindex = {{"type":"stdio","command":"{command}","args":[],"mode":"optional"}}',
+        ]
+
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return [f"Added Muse MCP server: kindex -> {command}", f"Wrote {settings_path}"]
+
+
+def uninstall_muse_mcp(config: "Config", dry_run: bool = False) -> list[str]:
+    """Remove Kindex MCP config from Muse's settings.json."""
+    settings_path = config.muse_path / "settings.json"
+
+    if not settings_path.exists():
+        return ["No Muse settings.json found"]
+
+    data = _read_json_object(settings_path)
+    mcp_servers = data.get("mcpServers", {})
+
+    if "kindex" not in mcp_servers:
+        return ["No Kindex Muse MCP server found"]
+
+    if dry_run:
+        return [f"Would remove Muse MCP server from {settings_path}"]
+
+    del mcp_servers["kindex"]
+    if mcp_servers:
+        data["mcpServers"] = mcp_servers
+    else:
+        data.pop("mcpServers", None)
+
+    settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return [f"Removed Muse MCP server from {settings_path}"]
 
 
 # The Kindex OpenCode plugin. OpenCode has no settings-file hook LIST like Claude
@@ -780,13 +877,13 @@ def install_opencode_hooks(config: "Config", dry_run: bool = False) -> list[str]
     because the MCP server's cwd is not the project's).
     """
     plugin_path = config.opencode_path / "plugin" / "kindex.js"
-    if plugin_path.exists() and plugin_path.read_text() == _OPENCODE_PLUGIN_JS:
+    if plugin_path.exists() and plugin_path.read_text(encoding="utf-8") == _OPENCODE_PLUGIN_JS:
         return ["OpenCode plugin already installed"]
     verb = "Updated" if plugin_path.exists() else "Added"
     if dry_run:
         return [f"Would write Kindex OpenCode plugin to {plugin_path}"]
     plugin_path.parent.mkdir(parents=True, exist_ok=True)
-    plugin_path.write_text(_OPENCODE_PLUGIN_JS)
+    plugin_path.write_text(_OPENCODE_PLUGIN_JS, encoding="utf-8")
     return [f"{verb} Kindex OpenCode plugin (kin prime on session start)",
             f"Wrote {plugin_path}"]
 
@@ -805,7 +902,13 @@ def uninstall_opencode_hooks(config: "Config", dry_run: bool = False) -> list[st
 _CURSOR_SUPERVISOR_EVENTS = ("sessionStart", "beforeSubmitPrompt", "postToolUse", "afterMCPExecution", "afterAgentResponse", "stop")
 
 
-def _is_cursor_supervisor_hook(entry: Any) -> bool:
+_CURSOR_SUPERVISOR_ARGS = ["supervisor-hook", "--adapter", "cursor"]
+# Cursor's supervisor hook only speaks when the supervisor has something to say;
+# the session-start prime is what every other client gets on sessionStart.
+_CURSOR_PRIME_ARGS = ["prime", "--for", "hook", "--adapter", "cursor"]
+
+
+def _is_cursor_kindex_hook(entry: Any, args: list[str]) -> bool:
     """Recognize only the exact Kindex command, including earlier install paths."""
     if not isinstance(entry, dict) or not isinstance(entry.get("command"), str):
         return False
@@ -816,17 +919,21 @@ def _is_cursor_supervisor_hook(entry: Any) -> bool:
             if not parts[2].startswith(prefix):
                 return False
             parts = shlex.split(parts[2][len(prefix):])
-        if parts[-3:] != ["supervisor-hook", "--adapter", "cursor"]:
+        if parts[-len(args):] != args:
             return False
-        return (len(parts) == 4 and Path(parts[0]).name == "kin") or (
-            len(parts) == 6 and parts[1:3] == ["-m", "kindex.cli"])
+        return (len(parts) == len(args) + 1 and Path(parts[0]).name == "kin") or (
+            len(parts) == len(args) + 3 and parts[1:3] == ["-m", "kindex.cli"])
     except ValueError:
         return False
 
 
+def _is_cursor_supervisor_hook(entry: Any) -> bool:
+    return _is_cursor_kindex_hook(entry, _CURSOR_SUPERVISOR_ARGS)
+
+
 def _configure_cursor_hooks(config: "Config", *, uninstall: bool, dry_run: bool) -> list[str]:
     path = config.cursor_path / "hooks.json"
-    data = json.loads(path.read_text()) if path.exists() else {}
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     if not isinstance(data, dict):
         raise ValueError("Cursor hooks configuration must be an object; it was not changed")
     original = json.dumps(data, sort_keys=True)
@@ -835,17 +942,22 @@ def _configure_cursor_hooks(config: "Config", *, uninstall: bool, dry_run: bool)
         raise ValueError("Cursor hooks must be an object; existing configuration was not changed")
     if data.get("version", 1) != 1:
         raise ValueError("Unsupported Cursor hooks version; existing configuration was not changed")
-    command = _kin_hook_command(_find_kin_path(), ["supervisor-hook", "--adapter", "cursor"])
+    kin_path = _find_kin_path()
+    command = _kin_hook_command(kin_path, _CURSOR_SUPERVISOR_ARGS)
     for event in _CURSOR_SUPERVISOR_EVENTS:
         entries = hooks.get(event, [])
         if not isinstance(entries, list):
             raise ValueError(f"Cursor {event} hooks must be an array; configuration was not changed")
-        entries = [entry for entry in entries if not _is_cursor_supervisor_hook(entry)]
+        entries = [entry for entry in entries if not _is_cursor_supervisor_hook(entry)
+                   and not (event == "sessionStart"
+                            and _is_cursor_kindex_hook(entry, _CURSOR_PRIME_ARGS))]
         if not uninstall:
             entry = {"command": command, "timeout": 20}
             if event == "stop":
                 entry["loop_limit"] = 1
             entries.append(entry)
+        if not uninstall and event == "sessionStart":
+            entries.append({"command": _kin_hook_command(kin_path, _CURSOR_PRIME_ARGS), "timeout": 20})
         if entries:
             hooks[event] = entries
         else:
@@ -860,7 +972,7 @@ def _configure_cursor_hooks(config: "Config", *, uninstall: bool, dry_run: bool)
     if dry_run:
         return [f"Would {verb.lower()} Cursor Kindex supervisor hooks in {path}"]
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return [f"{'Removed' if uninstall else 'Installed'} Cursor Kindex supervisor hooks in {path}"]
 
 
@@ -880,7 +992,7 @@ def install_cursor_mcp(config: "Config", dry_run: bool = False) -> list[str]:
     actions = []
 
     if settings_path.exists():
-        data = json.loads(settings_path.read_text())
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
     else:
         data = {}
 
@@ -899,7 +1011,7 @@ def install_cursor_mcp(config: "Config", dry_run: bool = False) -> list[str]:
         return actions
 
     settings_path.parent.mkdir(parents=True, exist_ok=True)
-    settings_path.write_text(json.dumps(data, indent=2) + "\n")
+    settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     actions.append("Added Cursor MCP server: kindex -> kin-mcp")
     actions.append(f"Wrote {settings_path}")
     return actions
@@ -912,7 +1024,7 @@ def uninstall_cursor_mcp(config: "Config", dry_run: bool = False) -> list[str]:
     if not settings_path.exists():
         return ["No Cursor mcp.json found"]
 
-    data = json.loads(settings_path.read_text())
+    data = json.loads(settings_path.read_text(encoding="utf-8"))
     mcp_servers = data.get("mcpServers", {})
 
     if "kindex" not in mcp_servers:
@@ -927,7 +1039,7 @@ def uninstall_cursor_mcp(config: "Config", dry_run: bool = False) -> list[str]:
     else:
         data.pop("mcpServers", None)
 
-    settings_path.write_text(json.dumps(data, indent=2) + "\n")
+    settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return [f"Removed Cursor MCP server from {settings_path}"]
 
 
@@ -964,7 +1076,7 @@ def install_launchd(config: "Config", dry_run: bool = False) -> list[str]:
     if not dry_run:
         launch_agents.mkdir(parents=True, exist_ok=True)
         log_dir.mkdir(parents=True, exist_ok=True)
-        plist_path.write_text(plist_content)
+        plist_path.write_text(plist_content, encoding="utf-8")
         _launchctl_reload(plist_path)
         actions.append(f"Installed launchd plist: {plist_path}")
         actions.append("Loaded with launchctl")
@@ -1261,7 +1373,7 @@ def install_reminder_daemon(config: "Config", dry_run: bool = False) -> list[str
     if not dry_run:
         launch_agents.mkdir(parents=True, exist_ok=True)
         log_dir.mkdir(parents=True, exist_ok=True)
-        plist_path.write_text(plist_content)
+        plist_path.write_text(plist_content, encoding="utf-8")
         _launchctl_reload(plist_path)
         actions.append(f"Installed reminder daemon: {plist_path}")
         actions.append(f"Check interval: {interval}s")
@@ -1311,6 +1423,32 @@ _KIN_MERGE_ATTRS = (
     ".kin/code-map.json merge=kindex",
 )
 _KIN_MERGE_ATTR_HEADER = "# Kindex generated artifacts: structured union merge"
+_KIN_TEXT_ATTRS = (
+    ".kin/config text eol=lf !working-tree-encoding -filter -ident",
+    ".kin/*.json text eol=lf !working-tree-encoding -filter -ident",
+    ".kin/*.jsonl text eol=lf !working-tree-encoding -filter -ident",
+    ".kin/*.md text eol=lf !working-tree-encoding -filter -ident",
+)
+_KIN_TEXT_ATTR_HEADER = "# Kindex tracked text: UTF-8 bytes and LF in every worktree"
+
+
+def install_kin_text_attributes(root: Path, dry_run: bool = False) -> list[str]:
+    """Add the tracked .kin UTF-8/LF policy when it is missing."""
+    attrs_path = root / ".gitattributes"
+    existing = attrs_path.read_text(encoding="utf-8").splitlines() if attrs_path.exists() else []
+    have = {line.strip() for line in existing}
+    missing = [line for line in _KIN_TEXT_ATTRS if line not in have]
+    if not missing:
+        return []
+    if dry_run:
+        return [f"[dry-run] add to .gitattributes: {missing}"]
+    lines = list(existing)
+    if lines and lines[-1].strip():
+        lines.append("")
+    lines.append(_KIN_TEXT_ATTR_HEADER)
+    lines.extend(missing)
+    attrs_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return [f"updated {attrs_path} (+{len(missing)} UTF-8/LF entries)"]
 
 
 def git_repo_root(start: "str | Path | None" = None) -> "Path | None":
@@ -1350,7 +1488,7 @@ def merge_driver_registered(root: "Path") -> bool:
     attrs_path = root / ".gitattributes"
     if not attrs_path.exists():
         return False
-    have = {line.strip() for line in attrs_path.read_text().splitlines()}
+    have = {line.strip() for line in attrs_path.read_text(encoding="utf-8").splitlines()}
     return all(attr in have for attr in _KIN_MERGE_ATTRS)
 
 
@@ -1361,7 +1499,7 @@ def install_merge_driver(root: "Path", dry_run: bool = False) -> list[str]:
     while ``.gitattributes`` (committed) points the ``.kin`` artifacts at it. Repos
     without the driver registered fall back to git's default merge gracefully.
     """
-    actions: list[str] = []
+    actions = install_kin_text_attributes(root, dry_run=dry_run)
     driver_cmd = f"{_find_kin_path()} merge-kin %O %A %B %P"
     for key, value in (
         ("merge.kindex.name", "Kindex .kin artifact structured merge"),
@@ -1375,7 +1513,7 @@ def install_merge_driver(root: "Path", dry_run: bool = False) -> list[str]:
         actions.append(f"git config {key} = {value}")
 
     attrs_path = root / ".gitattributes"
-    existing = attrs_path.read_text().splitlines() if attrs_path.exists() else []
+    existing = attrs_path.read_text(encoding="utf-8").splitlines() if attrs_path.exists() else []
     have = {line.strip() for line in existing}
     missing = [a for a in _KIN_MERGE_ATTRS if a not in have]
     if not missing:
@@ -1389,7 +1527,7 @@ def install_merge_driver(root: "Path", dry_run: bool = False) -> list[str]:
         lines.append("")
     lines.append(_KIN_MERGE_ATTR_HEADER)
     lines.extend(missing)
-    attrs_path.write_text("\n".join(lines) + "\n")
+    attrs_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     actions.append(f"updated {attrs_path} (+{len(missing)} entries)")
     return actions
 
@@ -1411,13 +1549,13 @@ def uninstall_merge_driver(root: "Path", dry_run: bool = False) -> list[str]:
     attrs_path = root / ".gitattributes"
     if attrs_path.exists():
         drop = set(_KIN_MERGE_ATTRS) | {_KIN_MERGE_ATTR_HEADER}
-        kept = [ln for ln in attrs_path.read_text().splitlines() if ln.strip() not in drop]
+        kept = [ln for ln in attrs_path.read_text(encoding="utf-8").splitlines() if ln.strip() not in drop]
         if dry_run:
             actions.append(f"[dry-run] strip kindex entries from {attrs_path}")
         elif any(ln.strip() for ln in kept):
-            attrs_path.write_text("\n".join(kept).rstrip() + "\n")
+            attrs_path.write_text("\n".join(kept).rstrip() + "\n", encoding="utf-8", newline="\n")
             actions.append(f"stripped kindex entries from {attrs_path}")
         else:
-            attrs_path.write_text("")
+            attrs_path.write_text("", encoding="utf-8", newline="\n")
             actions.append(f"cleared {attrs_path}")
     return actions

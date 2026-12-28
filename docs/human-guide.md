@@ -67,6 +67,9 @@ kin setup-antigravity-md --install
 kin setup-opencode-mcp
 kin setup-agents-md --install --global
 
+# Muse
+kin setup-muse-mcp
+
 # Cursor
 kin setup-cursor-mcp
 kin setup-cursor-rules --install
@@ -123,6 +126,42 @@ Candidate retention defaults to seven days and must be positive:
 capture:
   candidate_ttl_days: 7
 ```
+
+### Replay a proposed correction without promoting it
+
+Use a pending capture as a hypothetical replacement for one node's content.
+Supply exact IDs from one selected Kindex graph, an evaluation instant with a
+time zone, and a replay ID of your choosing.
+
+```bash
+kin candidate replay "$candidate" --target-node-id "$target" \
+  --evidence-node-id "$source" --at 2026-08-18T12:00:00Z --replay-id case-1 --json
+```
+
+The full MCP tool is `candidate_replay`. In Python, pass a store opened with
+`kindex.query_context.open_query_store(config)` to
+`kindex.proposal_replay.replay_proposal` with `candidate_id`, `target_node_id`,
+`evidence_node_ids`, `evaluation_time` and `replay_id`. Close the store after use.
+Repeat `--evidence-node-id` for up to 12 distinct sources. For retained spans,
+also supply `--evidence-session-id` and up to 12 `--evidence-id` UUIDs from that
+session. Include each span's source node explicitly. To check all selected spans
+without comparing a proposal, use the [selected evidence manifest](query-context.md#selected-evidence-manifest).
+
+Replay compares exact UTF-8 bytes in one read snapshot. Each side lists any
+matching evidence IDs. `changed` and `unchanged` describe content only. A
+`conflict`, `stale`, `missing` or `unknown` result includes reasons on the
+affected inputs. Replay never follows titles, aliases or replacement links.
+It declines unbound contradictions and limits inspection to 256 KiB of
+payload per candidate or node and 64 incident edges per node. The evaluation instant controls
+validity and expiry within the selected snapshot. It cannot reconstruct history.
+
+When all versions are available, `receipt.sha256` binds the comparison, graph,
+scope, replay identity, time, proposal and evidence. The capture source digest
+identifies the extraction input. It does not establish that the selected
+evidence supports the proposal. Repeat the request with
+`--expected-receipt-sha256` to detect drift. A mismatch returns `stale` and
+withholds the receipt. Replay records no use and grants no authority. Promotion
+still requires independent review and the token from `candidate show`.
 
 ## Use Trusted Projections Deliberately
 
@@ -345,6 +384,39 @@ wanted changes made after it. Reversible per-merge receipts (restore just the
 merged node) are the R3 line item in
 `docs/prd-lineage-grounding-2026-08.md`.
 
+## Mask Known Secrets
+
+Kindex already redacts recognizable credential formats. To guarantee it never
+keeps a secret you know about, name the files that hold them in your own
+config (`~/.config/kindex/kin.yaml`; a project's `.kin/config` cannot set,
+weaken or disable this):
+
+```yaml
+secret_mask:
+  files: [~/.profile]
+  # keys: [OPENAI_API_KEY, github, "AWS_*_KEY"]  # default: names containing KEY, TOKEN, SECRET, ...
+  # min_length: 8
+```
+
+Any value from a selected `NAME=VALUE` line becomes `$NAME` wherever Kindex
+stores or shows text. See the README's Masking Known Secrets section for the
+parsing and key-selection rules.
+
+Rows written before you enabled it are masked on output but still stored. Clean
+them with:
+
+```bash
+kin mask scan           # counts per key name and table.column, never values
+kin mask scan --apply   # rewrite as $NAME after a recovery snapshot
+```
+
+`--apply` snapshots each database first (see the next section for where
+snapshots live and how to restore), rewrites matching cells with SQLite's
+`secure_delete` on, rebuilds the FTS index, requeues changed nodes for
+embedding and records a `secret_mask_apply` entry in `kin changelog`. The
+snapshot keeps the unmasked values; delete it after checking the result.
+Identifiers that contain a secret are listed for you to rename, not rewritten.
+
 ## Use Reminders
 
 Reminders are stored in Kindex and fired by a checker. Creating a reminder does
@@ -369,8 +441,8 @@ own schedule, so due reminders fire even when a maintenance run is slow or
 stalled. Within `kin cron` itself, reminders are checked before any ingest,
 LLM, or embedding work.
 
-Wake reminders can start headless Codex or OpenCode follow-up turns when the
-checker runs:
+Wake reminders can start headless Codex, Claude, Antigravity, Cursor, OpenCode
+or Muse follow-up turns when the checker runs:
 
 ```bash
 kin remind create "Continue rollout check" --at "in 10 minutes" \
@@ -382,9 +454,11 @@ kin remind create "Continue OpenCode build" --at "in 10 minutes" \
   --instructions "Continue the build triage."
 ```
 
-Boundary: these wakeups run `codex exec` or `opencode run` from the
-daemon/cron context. They do not interrupt an idle terminal UI unless that host
-adds a same-thread wake API.
+Wakeups run from the daemon/cron context. Codex can queue to the same explicit
+session on an active-writer conflict; other clients support headless resume,
+not live injection. Notification output independently defaults to `/dev/null`.
+See [notification routing](https://github.com/wandercom/kindex/blob/main/docs/notification-routing.md) for file/device/descriptor/HTTP
+destinations, session support and queued/uncertain delivery states.
 
 ## Keep Project Context Portable
 
@@ -402,6 +476,22 @@ kin ingest code --directory .
 kin index
 kin export code-map --directory . --project-name kindex --output .kin/code-map.json
 ```
+
+To keep vendored or generated files out of the code graph, list them under
+`code_ingest.exclude` in `.kin/config`. The patterns add to the built-in
+excludes (`tests/*`, `vendor/*`, `node_modules/*`, and so on) and match each
+file's path relative to the repository root, whichever directory you ingest:
+
+```yaml
+code_ingest:
+  unity: true
+  exclude:
+    - "client/Assets/Licensed/*"
+    - "*.mat"
+```
+
+The next full `kin ingest code` retires nodes for files a new pattern covers.
+A run cut short by `--limit` retires nothing.
 
 ### Transfer a graph snapshot
 

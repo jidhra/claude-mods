@@ -2,7 +2,7 @@
   "$schema": "https://modelcontextprotocol.io/schemas/server-card.json",
   "serverInfo": {
     "name": "kindex",
-    "version": "0.48.1",
+    "version": "0.55.0",
     "title": "Kindex",
     "description": "Persistent knowledge graph for Claude Code, Codex, Gemini CLI, Google Antigravity, OpenCode, Cursor, and other AI-assisted workflows. Quarantined automatic capture, explicit verification and invalidation, trusted-only retrieval, bounded trusted resume, hybrid FTS5 + graph retrieval, operational guardrails, reminders, and git-tracked .kin project context.",
     "homepage": "https://kindex.tools",
@@ -10,7 +10,7 @@
     "repository": "https://github.com/wandercom/kindex",
     "documentation": "https://kindex.tools/mcp-agent-guide.md",
     "humanGuide": "https://kindex.tools/human-guide.md",
-    "license": "MIT",
+    "license": "BUSL-1.1",
     "vendor": {
       "name": "Wander",
       "url": "https://github.com/wandercom"
@@ -57,6 +57,8 @@
     ],
     "tools": [
       "search",
+      "recall_cues_build",
+      "recall_cues_status",
       "add",
       "edit",
       "supersede",
@@ -70,6 +72,7 @@
       "suggest",
       "candidate_list",
       "candidate_show",
+      "candidate_replay",
       "candidate_accept",
       "candidate_reject",
       "candidate_prune",
@@ -77,6 +80,7 @@
       "verify",
       "invalidate",
       "stale_check",
+      "mask_scan",
       "graph_stats",
       "graph_heal",
       "graph_merge",
@@ -86,6 +90,12 @@
       "tag_start",
       "tag_update",
       "tag_resume",
+      "evidence_snapshot",
+      "evidence_retain",
+      "evidence_inspect",
+      "evidence_project",
+      "query_context",
+      "context_evidence_manifest",
       "task_add",
       "task_done",
       "task_list",
@@ -125,7 +135,14 @@
       "kinbase_status",
       "kinbase_explain",
       "kinbase_submit",
-      "candidate_create"
+      "candidate_create",
+      "practical_memory",
+      "correction_references",
+      "sim_control_status",
+      "sim_attention",
+      "sim_backoff",
+      "sim_clear_control",
+      "sim_ack"
     ],
     "resources": [],
     "prompts": []

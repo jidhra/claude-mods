@@ -276,25 +276,31 @@ Use `watch_resolve` once the risk is fixed or irrelevant.
 
 ### Use Reminders
 
-Use `remind_create` for time-based follow-up. A reminder may include a shell
-action, natural-language instructions, or a headless Codex/OpenCode wakeup. Use
-`wake=codex` or `wake=opencode` with optional `wake_session`, `wake_cwd`,
-`wake_model`, and `wake_agent` fields to start or resume a noninteractive turn
-when the reminder fires.
+Use `remind_create` for time-based follow-up. `wake` accepts `codex`, `claude`,
+`antigravity`, `cursor`, `opencode`, or `muse`; `wake_session` preserves an explicit
+session, and `wake_cwd` pins the working directory at creation. `wake_agent` is
+OpenCode-only. `destination` selects an independent notification sink: `/dev/null`
+(the default), an absolute file/device path, `fd:N`, or an HTTP(S) JSON POST URL.
 
-Do not treat reminders as reentrant interrupts for an idle interactive thread.
-`remind_create` stores the reminder; it fires only when `kin remind check`,
-`kin remind exec`, `kin cron`, or an installed `kin setup-cron` schedule runs.
-Codex wakeups launch `codex exec` (or `codex exec resume ...`) from that
-daemon/cron context. OpenCode wakeups launch `opencode run` with `--session` or
-`--continue` when requested. If the host has no same-thread wake server,
-Kindex starts a headless follow-up turn instead of prodding the original TUI.
+Creation stores the reminder; a checker or manual execution must later run it.
+Headless resume is not live injection. Only Codex has a same-session queue fallback
+for recognized active-writer conflicts. `queued` means accepted, not executed;
+`submission_unknown` requires inspection. Neither state is automatically resent.
+See [notification routing](https://github.com/wandercom/kindex/blob/main/docs/notification-routing.md) for exact transport and
+acknowledgment semantics. Never claim execution from queue acceptance.
 
 ## What Not To Capture
 
 Do not capture trivial file reads, routine git status output, obvious
 boilerplate, private secrets, duplicate knowledge, or every step of a
 transcript. Capture what should help a future agent or future user.
+
+When the user sets `secret_mask` in `~/.config/kindex/kin.yaml`, values from
+the env files it names (such as `~/.profile`) are stored and shown as `$NAME`.
+Refer to a secret by that name; never try to recover the value. `mask_scan()`
+reports stored occurrences by key name, and `mask_scan(apply=True)` rewrites
+them after a recovery snapshot. A project's `.kin/config` cannot set or weaken
+`secret_mask`.
 
 ## Recommended Startup Behavior
 
@@ -372,6 +378,21 @@ Antigravity uses standalone MCP config files, so Kindex writes both
 `~/.gemini/config/hooks.json`: Kindex installs PreInvocation context priming and
 prompt checks, PreToolUse advisory attention plus config-write permission
 gating, and Stop-time reinforcement enqueue.
+
+### Muse
+
+```bash
+kin setup-muse-mcp
+```
+
+Muse reads `~/.config/muse/settings.json` (camelCase `mcpServers`; never add a
+legacy `mcp_servers` key, which makes Muse drop every MCP server). Muse already
+loads Claude Code and Codex personal rules, so `kin setup-agents-md --install --global`
+covers its directives. Muse does not run Claude or Codex hooks, and Kindex does
+not yet install Muse-native hooks. Or hand-edit:
+```json
+{ "mcpServers": { "kindex": { "type": "stdio", "command": "/opt/homebrew/bin/kin-mcp", "args": [], "mode": "optional" } } }
+```
 
 ### OpenCode
 

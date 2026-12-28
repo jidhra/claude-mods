@@ -313,6 +313,18 @@ class TestSetupCodex:
         assert len(data["hooks"]["PostToolUse"]) == 1
         assert len(data["hooks"]["SessionStart"]) == 1
 
+    def test_setup_codex_hooks_tells_the_user_to_trust_them(self, tmp_path):
+        """A write or a dry run says how to trust the hooks (the startup review
+        or /hooks); an unchanged install says nothing more."""
+        from kindex.setup import CODEX_TRUST_NOTICE, install_codex_hooks
+
+        cfg = Config(data_dir=str(tmp_path), codex_dir=str(tmp_path / ".codex"))
+        assert CODEX_TRUST_NOTICE in install_codex_hooks(cfg, dry_run=True)
+        assert CODEX_TRUST_NOTICE in install_codex_hooks(cfg)
+        assert CODEX_TRUST_NOTICE not in install_codex_hooks(cfg)
+        assert "/hooks" in CODEX_TRUST_NOTICE
+        assert "startup" in CODEX_TRUST_NOTICE
+
     def test_uninstall_codex_hooks_preserves_other_hooks(self, tmp_path):
         """Uninstall should remove only Kindex prompt-check hooks."""
         from kindex.setup import install_codex_hooks, uninstall_codex_hooks
@@ -442,6 +454,22 @@ class TestSetupAntigravity:
         assert editor["mcpServers"]["other"] == {"command": "other-mcp"}
         assert editor["mcpServers"]["kindex"] == {"command": "kin-mcp", "args": []}
         assert cli["mcpServers"]["kindex"] == {"command": "kin-mcp", "args": []}
+
+    def test_install_antigravity_mcp_replaces_a_dangling_symlink(self, tmp_path):
+        from kindex.setup import install_antigravity_mcp
+
+        ag_dir = tmp_path / ".gemini" / "config"
+        cli_dir = tmp_path / ".gemini" / "antigravity-cli"
+        ag_dir.mkdir(parents=True)
+        cli_dir.mkdir(parents=True)
+        (cli_dir / "mcp_config.json").symlink_to(tmp_path / "deleted" / "mcp_config.json")
+
+        cfg = Config(data_dir=str(tmp_path), antigravity_dir=str(ag_dir), antigravity_cli_dir=str(cli_dir))
+        install_antigravity_mcp(cfg)
+
+        installed = cli_dir / "mcp_config.json"
+        assert not installed.is_symlink()
+        assert json.loads(installed.read_text())["mcpServers"]["kindex"] == {"command": "kin-mcp", "args": []}
 
     def test_uninstall_antigravity_mcp_preserves_other_servers(self, tmp_path):
         from kindex.setup import uninstall_antigravity_mcp
@@ -665,6 +693,25 @@ class TestSetupCursor:
 
 
 class TestSetupCron:
+    def test_setup_cron_reports_legacy_scheduler_state_without_traceback(self, tmp_path):
+        import os
+
+        state_home = tmp_path / "state"
+        state_file = state_home / "kindex" / "scheduler-state.json"
+        state_file.parent.mkdir(parents=True)
+        raw = '{"stores":{"C:/Users/José/db.sqlite":{}},"applied":60}'.encode("cp1252")
+        state_file.write_bytes(raw)
+        env = {**os.environ, "XDG_STATE_HOME": str(state_home)}
+        result = subprocess.run(
+            [sys.executable, "-m", "kindex.cli", "setup-cron", "--method", "launchd",
+             "--dry-run", "--data-dir", str(tmp_path / "data")],
+            capture_output=True, text=True, timeout=30, env=env,
+        )
+        assert result.returncode == 2
+        assert "Back it up and convert a copy" in result.stderr
+        assert "Traceback" not in result.stderr
+        assert state_file.read_bytes() == raw
+
     def test_setup_cron_dry_run(self, tmp_path):
         d = str(tmp_path)
         run("init", data_dir=d)
@@ -723,3 +770,78 @@ class TestSetupCron:
 
         assert actions == ["No launchd plist found"]
         run.assert_not_called()
+
+
+class TestSetupMuse:
+    def test_install_muse_mcp_preserves_settings(self, tmp_path):
+        from kindex.setup import install_muse_mcp
+
+        muse_dir = tmp_path / ".config" / "muse"
+        muse_dir.mkdir(parents=True)
+        settings = muse_dir / "settings.json"
+        settings.write_text(json.dumps({"schema_version": 1, "provider": "meta"}))
+
+        cfg = Config(data_dir=str(tmp_path), muse_dir=str(muse_dir))
+        actions = install_muse_mcp(cfg)
+
+        assert any("Muse MCP" in a for a in actions)
+        data = json.loads(settings.read_text())
+        assert data["provider"] == "meta"
+        server = data["mcpServers"]["kindex"]
+        assert server["type"] == "stdio"
+        assert server["command"].endswith("kin-mcp")
+        assert server["args"] == []
+        assert server["mode"] == "optional"
+        assert "mcp_servers" not in data
+
+    def test_install_muse_mcp_idempotent(self, tmp_path):
+        from kindex.setup import install_muse_mcp
+
+        cfg = Config(data_dir=str(tmp_path), muse_dir=str(tmp_path / "muse"))
+        install_muse_mcp(cfg)
+        assert any("already installed" in a for a in install_muse_mcp(cfg))
+
+    def test_install_muse_mcp_refuses_legacy_key(self, tmp_path):
+        from kindex.setup import install_muse_mcp
+
+        muse_dir = tmp_path / "muse"
+        muse_dir.mkdir()
+        settings = muse_dir / "settings.json"
+        original = json.dumps({"mcp_servers": {"other": {"command": "x"}}})
+        settings.write_text(original)
+
+        cfg = Config(data_dir=str(tmp_path), muse_dir=str(muse_dir))
+        actions = install_muse_mcp(cfg)
+
+        assert any("Refusing" in a for a in actions)
+        assert settings.read_text() == original
+
+    def test_install_muse_mcp_dry_run_does_not_write(self, tmp_path):
+        from kindex.setup import install_muse_mcp
+
+        muse_dir = tmp_path / "muse"
+        cfg = Config(data_dir=str(tmp_path), muse_dir=str(muse_dir))
+        actions = install_muse_mcp(cfg, dry_run=True)
+        assert any("Would add" in a for a in actions)
+        assert not (muse_dir / "settings.json").exists()
+
+    def test_uninstall_muse_mcp_preserves_other_servers(self, tmp_path):
+        from kindex.setup import uninstall_muse_mcp
+
+        muse_dir = tmp_path / "muse"
+        muse_dir.mkdir()
+        settings = muse_dir / "settings.json"
+        settings.write_text(json.dumps({
+            "provider": "meta",
+            "mcpServers": {
+                "kindex": {"type": "stdio", "command": "kin-mcp", "mode": "optional"},
+                "other": {"type": "stdio", "command": "other", "mode": "optional"},
+            },
+        }))
+
+        cfg = Config(data_dir=str(tmp_path), muse_dir=str(muse_dir))
+        uninstall_muse_mcp(cfg)
+
+        data = json.loads(settings.read_text())
+        assert data["provider"] == "meta"
+        assert list(data["mcpServers"]) == ["other"]

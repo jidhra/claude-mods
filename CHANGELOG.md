@@ -4,6 +4,447 @@ All notable changes to Kindex are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.55.0] - 2026-12-26
+
+### Added
+- Read-only selected evidence manifests and shadow proposal replay. Their
+  commitments do not authorize promotion or establish delivery or use.
+- Chronological shadow evaluation for decision utility and read-only capture of
+  prospective evidence.
+- Opt-in task admission bound to current Signet receipts, with local proof and
+  read-only observation records; no new grant of authority.
+- Synthetic channel, topic, and decider fixtures and an owner-local versioned
+  draft metadata plan editor. These are not live authorization or channel changes.
+
+### Fixed
+- `kin cron` no longer repeats its two most expensive passes when they have
+  nothing to do. Graph hygiene skips an orphan whose title search found no
+  connected node until its title changes or 24 hours pass, so auto-linking an
+  orphan to a newly connected node can now lag by up to a day. The stale
+  embedding scan judges freshness in bulk instead of joining to the vector
+  table once per node.
+
+## [0.54.3] - 2026-12-14
+
+### Fixed
+- The Claude plugin's MCP launcher (`scripts/claude-plugin/kin-mcp`) is executable
+  again. Without the exec bit Claude Code failed to start the plugin's `kindex`
+  server (EACCES), agents concluded Kindex was down, fell back to the `kin` CLI,
+  and Signet's Kindex edit gate (which counts MCP calls) refused every edit.
+- `scripts/sync-version.sh` keeps each file's mode. It renamed a `mktemp` copy
+  (mode 600) over every file it versioned, which is how the launcher lost its exec
+  bit at release; `test_claude_plugin_launchers_are_executable` now guards it.
+- Cursor sessions now get the session-start prime like Claude, Codex, Antigravity
+  and OpenCode. `kin setup-cursor-hooks` adds `kin prime --for hook --adapter cursor`
+  on `sessionStart` beside the supervisor hook, and `kin prime` renders Cursor's
+  `additional_context` envelope. Reinstalling is idempotent; uninstall removes both.
+
+## [0.54.2] - 2026-11-12
+
+### Fixed
+- Incompatible embedding fingerprints and unknown legacy index identity now fail
+  closed without erasing vectors, metadata or pending work. Explicit provider
+  settings and ordinary indexing commands do not authorize index replacement.
+  Restore matching settings to reuse the index; migration is a separate procedure.
+- Semantic CLI/MCP retrieval surfaces actionable fingerprint errors instead of
+  silently hiding incompatible vector results. Scheduled drains fail without
+  prompts or provider calls, and unexpected embedding CLI failures exit nonzero.
+- A stale `vec_meta` identity without a vector table no longer blocks creating a
+  fresh index. An uninitialized optional index reports 0/N coverage as a doctor
+  warning. Read-only secondary graphs retain lexical/graph results with an
+  explicit warning when their vector identity differs; nonsemantic task-nearby
+  and optional compact-hook context remain available.
+- Fingerprint errors show stored and current provider/model/dimension/strategy,
+  and `kin embed status` prints the same coverage and identity details in human
+  output as it already did in JSON.
+
+### Added
+- `kin doctor` and `kin embed status` report embedding coverage, content
+  freshness, quarantine and the latest retained vector update. Timestamp age alone is not
+  an error, and diagnostics do not reindex, including under `doctor --fix`.
+
+## [0.54.1] - 2026-11-09
+
+### Fixed
+- MCP Registry publication retries transient publisher download failures within
+  a bounded time limit and extracts only after a successful download. The 0.54.0
+  package reached PyPI, but its registry job failed on an upstream HTTP 504.
+
+## [0.54.0] - 2026-11-09
+
+### Changed
+- Linked Git worktrees and Factory clones marked with
+  `.kindex-no-index` are excluded from automatic project/session
+  discovery and paid project maintenance, without an establishment bypass.
+  Local context, generated artifacts, data and queued work are preserved.
+- Ordinary canonical checkouts retain indexing without new approval. New
+  `kin project status|wip|establish` commands manage explicit local classification.
+  Existing Factory clones require marker backfill from their lifecycle records;
+  existing profile/global content and queues are not reclassified. See README
+  migration and Factory integration notes.
+- Explicit content-indexing commands and ingestion adapters enforce the same
+  transient boundary, including marked descendants and source files ingested
+  into another graph. Query embeddings, local capture and generated artifacts
+  remain available; exclusion does not retire existing code records.
+- Session discovery resolves cwd-less encoded canonical paths when unambiguous.
+  Unknown historical provenance is deferred with durable local attribution and
+  visible status/cron diagnostics; unchanged transcripts can be retried after
+  canonical evidence is restored. Observed transient sessions remain excluded.
+
+### Fixed
+- Embedding queue drains skip fresh complete generations and archived nodes;
+  identical content/configuration can reuse local vectors despite uncertain provenance.
+- Completed contextual groups survive later failures and process interruption in
+  durable local checkpoints, without exposing partial generations to search.
+- Drain time budgets apply between provider requests within large documents.
+  Concurrent paid writers are serialized per graph without holding SQLite locks
+  over network calls. Older workers must be stopped when upgrading.
+- Authentication failures stop the current embedding pass; failures now include
+  nonsecret diagnostics and counters, propagate into cron results, and make the
+  embedding CLI exit nonzero. Checkpointing reduces replay but cannot guarantee
+  exactly-once provider charges across response/commit or timeout windows.
+
+## [0.53.0] - 2026-11-05
+
+### Added
+- `llm.timeout` configures the compact-hook extraction timeout. Kindex now derives
+  the installed Claude hook's kill timeout from it (`llm.timeout` + 4s, floor 10s).
+  Existing installs keep their previous 10-second hook until the Claude hook setup
+  is rerun.
+
+## [0.52.0] - 2026-11-02
+
+### Changed
+- Kindex is licensed under the Business Source License 1.1 instead of MIT.
+  Production use is allowed except offering Kindex to others as a hosted or
+  managed service; each version becomes available under the Apache License
+  2.0 four years after its release. Releases up to and including 0.51.0
+  remain available under MIT, and `LICENSE-MIT` keeps the MIT notice for
+  them and for code contributed under it.
+
+### Fixed
+- Antigravity sessions launched with `agy --add-dir` (every Factory seat) got no
+  Kindex context, no supervisor reviews and no health receipts, because each hook
+  refused a session with several workspaces. A session now belongs to the first
+  workspace in a Git worktree, in the order Antigravity reports them (launch
+  directory first).
+- Antigravity priming chose its topic from the directory holding `hooks.json`, so
+  every session got notes about Kindex's own configuration. It now uses the workspace.
+- Health counted no Antigravity Kindex use: agy reports MCP calls as one generic
+  `call_mcp_tool`, and shell calls as `run_command` with `CommandLine`. Sessions that
+  called Kindex hundreds of times raised `missing_use`.
+- Registered automation (Kinbase's classifier) no longer exhausts the Antigravity
+  health scan's bound, which left live sessions unobserved. More than 512 stored
+  conversations no longer does either.
+- Health no longer calls a session's identity conflicting because its receipts sit
+  under both the repository and its launch directory, or because it has `--add-dir`
+  workspaces. Antigravity's own record of the workspace outranks a hook receipt.
+- A hook diagnostic is sent to an Antigravity model once per turn, not before every
+  model call, where agents chased it instead of the user's work.
+- The supervisor hook no longer tells the model to pick a profile in a workspace
+  outside Git. It stays quiet and leaves a `no_worktree` health receipt.
+- `kin setup-antigravity-mcp` replaces a dangling `mcp_config.json` symlink.
+
+## [0.51.0] - 2026-11-02
+
+### Added
+- Independent reminder notification output to HTTP(S) POST, absolute file/device
+  paths or inherited descriptors; new defaults discard via `/dev/null`. CLI
+  `--destination` and MCP `destination` override the selected notification channel.
+- Explicit headless wake/resume targets for Claude, Antigravity, Cursor and Muse,
+  alongside Codex and OpenCode, retaining the creation-time session and directory.
+
+### Changed
+- Reminders with no explicit `reminders.default_channels` no longer send desktop
+  notifications: the default is now the `output` channel writing to `/dev/null`.
+  Explicit channel settings are unaffected. To keep desktop notifications, set
+  `default_channels: [system]`.
+- Codex queue outcomes are explicit. Accepted queues remain `queued`; uncertain
+  submissions are parked separately from completed turns and are not
+  automatically resent. Recurrences retain the prior delivery receipt and advance
+  to their next distinct occurrence.
+- Notifications describe the due item and intended wake separately. Output
+  delivery failures are retained in reminder metadata without noisy fallback.
+- Legacy system notifications now treat nonzero `osascript` exits as failures,
+  retain failed-attempt receipts, and distinguish submission from confirmed display.
+- Legacy unpinned `last` wake targets are refused; recreate them with a concrete
+  session rather than risking delivery to an unrelated newer session.
+
+### Fixed
+- A subscription review whose saved provider conversation no longer exists
+  retires it, so the next review starts fresh. AGY prunes old transcripts, and
+  these sessions previously failed every review until the allowance ran out.
+- Dream reports unresolvable pending suggestions once per run instead of one
+  line each. They are retried on every cycle, which grew the cron log without
+  bound.
+
+## [0.50.1] - 2026-11-01
+
+### Fixed
+- Node edits now commit field changes, expiry updates, and their required
+  changelog entry in one transaction. A failed write rolls back the edit;
+  lock and lifecycle checks use committed state, and concurrent appends
+  retain both additions or report an explicit SQLite conflict.
+- Node edits return the snapshot captured inside the edit transaction, so
+  post-commit access-time bookkeeping cannot report a durable append as
+  failed and cause a duplicate on retry. Deferred embedding-queue failures
+  remain observable as warnings without undoing the committed edit.
+- A refused nested edit leaves the caller's existing transaction untouched.
+  Direct edits retain access-time refresh inside the atomic transaction,
+  including successful no-op edits, without adding a spurious changelog entry.
+- User-level configuration paths follow the current HOME, including isolated
+  invocations that change it after importing Kindex.
+### Changed
+- Codex reminders queue prompts to a target session when it has an active
+  writer. A successful queue response confirms acceptance, not consumption or
+  execution; a prompt can remain pending until the session resumes.
+
+## [0.50.0] - 2026-10-30
+
+### Changed
+- `kin ask` and MCP `ask` defaults are for agents asking about their own
+  graph again. 0.49.0 made the configuration measured on LoCoMo,
+  LongMemEval-S and BEAM (F25) the default without noting it here; on a
+  coding graph it read about 16k tokens of evidence per question, answered
+  at reasoning effort xhigh once a graph passed 1,000 nodes, could take
+  "today" from the date of the last imported conversation, and applied
+  answering rules written for those benchmarks' judges. That configuration
+  is now `ask.preset: benchmark` (every option set explicitly still wins),
+  and the published scores are reproduced with it and `--as-of`. The agent
+  defaults:
+  - The wall clock, unless `--as-of` is given (`fixed_clock`,
+    `archive_clock` and `archival_time` off).
+  - No reasoning escalation: `hard_effort`, `large_effort` and
+    `dialogue_effort` are empty, and the named-dialogue planner is off.
+  - No second reading of a declining draft (`reread` off), so answers
+    stream again.
+  - The judge-oriented rules (`details`, `recall_only`, `episode_scope`,
+    `dialogue_focus`, `inference_candidates`, the LongMemEval question-shape
+    rules) and every large-memory (BEAM) option off.
+  - `wide_context_tokens` 8000, `max_output_tokens` 4000 and
+    `timeout_seconds` 120.
+  - A question that gets a detail wrong is told what the record says
+    (`ask.premise_corrections`).
+- MCP `ask` without `answer` returns about 4,000 tokens of evidence (8,000
+  for a count, list or summary), the size `context(level="evidence")`
+  returns, instead of the answer model's budget.
+- Directives `kin digest` reads from imported chats stay out of the
+  session-start prime, attention's candidates and the standing directives
+  until confirmed
+  (`kin set-state <id> confirmed true`; `ask.digest_directives` takes them
+  all). Per-person profiles are written only with `conversations.profiles:
+  true`.
+- Kindex reads and writes text files as UTF-8, including project `.kin/config`,
+  inbox items, and scheduler state. On Windows, older Kindex versions could
+  write non-ASCII text using the system code page. Files containing only ASCII
+  need no conversion. An invalid UTF-8 inbox item is left pending, and invalid
+  scheduler state is left unchanged; Kindex reports the affected path so it can
+  be repaired manually.
+
+  If a previously written text file reports an encoding error, stop Kindex's
+  background jobs and back up the original file and the selected Kindex graph
+  database. Confirm the file's original encoding before conversion; cp1252 is
+  common on older Western Windows installations but is not guaranteed. For a
+  file confirmed to be cp1252, create a UTF-8 copy with Python:
+
+  ```python
+  from pathlib import Path
+
+  source = Path("PATH_FROM_THE_ERROR")
+  raw = source.read_bytes()
+  try:
+      raw.decode("utf-8")
+  except UnicodeDecodeError:
+      pass
+  else:
+      raise SystemExit("Already valid UTF-8; inspect its text instead")
+  candidate = source.with_name(source.name + ".utf8")
+  candidate.write_bytes(raw.decode("cp1252").encode("utf-8"))
+  print(candidate)
+  ```
+
+  Review the copy's text and, for a Git-tracked file, its diff before replacing
+  the original. Then restart Kindex and retry the failed operation. Git tracks
+  selected `.kin` artifacts, but `.kin/local/` and database files are ignored;
+  generated `.kin/index.json` and `.kin/code-map.json` are not complete database
+  backups. Preserve those local files during repair.
+
+  Git attributes can also transform tracked `.kin` text during checkout or
+  `git add`. Kindex now adds UTF-8/LF rules to `.gitattributes` when creating
+  tracked `.kin` text. Commit that file with the artifacts.
+
+### Added
+- Explicit read-only source preparation through `kin context-query` and MCP
+  `query_context`, with independently budgeted retained handoff. Session evidence
+  capture, inspection and projection preserve exact source bindings; resume
+  includes evidence only with `--include-evidence` and its original session ID.
+  Ordinary search, resume and hooks retain their defaults.
+- Experimental practical-memory and correction-reference CLI/MCP operations for
+  explicit source-span indexes, retained evidence, exact references and selective
+  expansion. Practical-memory features require explicit request flags; optional
+  handoff and incoming-note navigation remain off, and metadata encoding defaults
+  to `full`. `lossless_common` is an explicit encoding option. No automatic
+  capture, dreaming scheduler, provider call or human beta is activated. Packing
+  can reduce serialized bytes; the fresh comparison found no recall improvement,
+  and organizer effectiveness remains unproven.
+- Optional offline recall cues (`recall_cues.enabled`, disabled by default):
+  bounded explicit CLI/MCP build and status operations maintain a separate
+  lexical sidecar with exact source support and source-only answer evidence.
+  Source changes invalidate cues until rebuilt. Forward migration v16 adds
+  sidecar metadata and FTS tables without changing authoritative nodes.
+- Optional adaptive Sim cadence (`sim.adaptive.enabled`): bounded intervals,
+  quiet-result backoff, provider failure cooldowns, and finite scoped controls.
+  `kin sim attention|backoff --duration-seconds N` requires `--conversation-id ID`
+  or explicit `--store`; `clear-control` removes that override. Matching local
+  MCP controls use the selected graph. Attention never overrides enablement,
+  privacy, or budget gates. Advice expires and tracks generated, emitted, and
+  explicitly acknowledged states; `kin sim ack --conversation-id ID --review-id ID`
+  acknowledges an emitted receipt. `control-status` shows sanitized state.
+
+- `kindex-remote` serves the graph to agents on other machines over streamable
+  HTTP behind Cloudflare Access (extra `kindex[remote]`). It binds loopback
+  only, verifies the Access JWT on every request, refuses a foreign Host
+  header, and serves an allowlist of graph tools; nothing that runs a
+  command, reads a host path or ingests from the host is reachable.
+
+### Fixed
+- Conversation claim revisions now include source expiry, and retraction clears
+  that conversation's claim bookkeeping so identical re-imports can regenerate
+  claims. Legacy revision keys refresh once on the next explicit claims backfill,
+  which may use the configured model budget; claims remain off by default.
+- Query handoff now rejects an entire selection containing an unknown evidence
+  ID, including mixed valid/unknown selections, without returning retained text.
+  The independent source baseline remains available, with bounded missing-ID
+  omissions in the empty handoff.
+- Session evidence rejects durable locators with mismatched selected project or
+  profile. New source-context/evidence CLI commands report SQLite failures as
+  generic unavailable errors instead of exposing traceback or SQL details.
+- `kin ask` counts only imported conversations and their digests as a large
+  memory, not code, notes and sessions, and reads the wide evidence budget
+  only for conversation text that has no digested facts.
+- Named-dialogue detection reads only conversation chunks: two "Key:"
+  lines in a code module or a decision ("Language:", "Rationale:") no longer
+  count as two people talking, and no longer move "today" or pull in
+  dialogue rules. Speaker names are stripped from search terms only there.
+- MCP `ask` with `answer=true` applies the same per-question reading rules
+  as `kin ask`.
+- Expiry is checked against real time, never against a fixed archive clock.
+- `--as-of` dates search recency as well as the prompt, with or without
+  `fixed_clock`.
+- A reread or verification with `hard_effort` unset uses `ask.effort`, as
+  documented, instead of high.
+- MCP `ask` with `answer=true` drafts from the same answer prompt as `kin
+  ask` (particulars, count readings and the other per-question guidance).
+- Scoring search candidates no longer records them as used: only returned
+  nodes are, so a deep search does not reset hundreds of nodes' decay.
+- Attention no longer treats a mutating `git` command as pure read-only
+  inspection. The read-only list named subcommands, so `git stash`, `git tag
+  v1`, `git branch feature`, `git config key value`, `git remote add` and
+  `git reflog expire` counted as inspection and the reminders for them never
+  fired. Those subcommands are read-only only in their inspecting form
+  (`git stash list`, `git tag -l`, `git branch`, `git config key`,
+  `git remote -v`, `git reflog`).
+- Attention tells a `git branch` listing from a `git branch` creation. A
+  verbosity flag is not a listing switch: `git branch -v feature/x` creates
+  the branch, and `-v` only makes a listing louder. The listing switches
+  (`--list`, `--merged`, `--contains`, `--points-at`, `--remotes`) take a
+  pattern or a commit-ish, so their argument is never a name to create. The
+  option-shaped writes are writes too: `git branch --set-upstream-to=<upstream>`,
+  `--unset-upstream` and `--edit-description` change the branch configuration
+  without naming a branch, and `git config edit`, `git config -e` and
+  `git config --edit` open the file for editing, while `git config get <key>`
+  reads a single value.
+- Attention also treats `git reflog drop` and `git reflog write` as actions,
+  while `git config --get-color` and `--get-colorbool` remain read-only even
+  when given an optional second argument.
+- Embedding replacement validates complete vectors and publishes atomically;
+  failed jobs rotate behind untouched jobs. Vector search refills candidates up
+  to SQLite's 4,096-candidate limit and batches node hydration without access writes.
+- Cron isolates store failures and maintains registered project queues using
+  trusted execution settings and bounded passes. Busy hooks skip within a short
+  lock deadline and record degraded health instead of waiting for a worker.
+- Storage rejects invalid node types before insertion, import, restore or derived
+  copies. Archive collisions preserve both copies for explicit review, including
+  legacy edge restore conflicts. Existing malformed data is not rewritten.
+
+## [0.49.0] - 2026-10-14
+
+### Added
+- `code_ingest.exclude` in `.kin/config` lists fnmatch globs that `kin ingest
+  code` leaves out, on top of the built-in and Unity excludes rather than in
+  place of them. Patterns match each file's path relative to the git
+  repository root, so `client/Assets/Licensed/*` names the same files whether
+  the ingest targets the root or `client/`. A single string is read as one
+  pattern and an empty `exclude:` as none. The next full ingest retires nodes for files a new pattern covers
+  and restores them if the pattern is removed; nodes archived by hand stay
+  archived, and a run cut short by `--limit` retires nothing.
+- Optional known-secret masking. `secret_mask: {files: [~/.profile]}` in the
+  user config makes every value of a selected `NAME=VALUE` line become `$NAME`
+  wherever Kindex stores or shows text: all store writes, ingestion, MCP tools,
+  hooks, FTS and embedding inputs, and every output path, so older rows come
+  out masked too. `keys` selects names (case-insensitive substring, `*` glob;
+  default: names containing KEY, TOKEN, SECRET, PASSWORD and similar) and
+  `min_length` (default 8) skips short values. A project's `.kin/config`
+  cannot set it. `kin mask scan` (MCP `mask_scan`) counts stored occurrences
+  per key name and location without printing values; `--apply` snapshots each
+  database, rewrites them, rebuilds FTS and requeues embeddings. kindex-lite
+  reads this one setting from the user config.
+- `kin setup-muse-mcp` registers `kin-mcp` as an optional stdio server in Muse's
+  `~/.config/muse/settings.json` (`--uninstall`, `--dry-run`). It refuses to write
+  while a legacy `mcp_servers` key is present, because Muse then ignores every MCP
+  server, and uses the absolute `kin-mcp` path because Muse passes MCP children a
+  small environment allowlist.
+- Turn-level conversation claims (`conversations.claims`, off by default).
+  `kin digest` reads a user/assistant conversation message by message and
+  records atomic claims in place of its per-conversation facts, each tied to
+  the message it came from (its place in the conversation and its words).
+  Dialogue between named speakers keeps its facts. `kin digest --claims` gives
+  conversations digested earlier claims without digesting them again.
+- `kin ask` options, all off by default: `ask.rank_order` (evidence most
+  relevant first), `position_order`, `position_labels`, `fact_sources` (a
+  claim shown with the words it came from), `surface_first` /
+  `surface_first_asked` (the earliest matching statement instead of the
+  latest), and `evidence_only` (return the assembled evidence with no answer
+  or verification call).
+- Reasoning effort `none` is accepted by `ask.effort`, `plan_effort` and
+  `hard_effort`.
+
+### Changed
+- Supervisor health counts Kindex use by a Claude session's subagents as use by
+  the session, so a session that delegates its Kindex work is no longer
+  reported `missing_use`. A recent session's `subagents/agent-*.jsonl` files
+  are scanned for Kindex calls only: their work does not make the session look
+  active, they never form a session of their own, a row naming a different
+  session than its directory is ignored. The newest 16 per session (64 in all)
+  are read; older ones are skipped, never a reason to report Claude
+  observation unavailable. A flat `agent-*.jsonl` beside the sessions is no
+  longer read as a session.
+
+### Fixed
+- Under a bound root, `kin config set --global` and `kin profile create` no
+  longer write the real `$HOME/kin.yaml` when the root's config directory
+  cannot be created (a `.config` that is a file, say); they write
+  `<root>/kin.yaml`. `kin profile create --config` resolves its path beneath
+  the bound root, as `kin config set --config` already did.
+- `kin setup-codex-hooks` says that Codex runs new or changed hooks only once
+  they are trusted, at its startup review prompt or in `/hooks`; until then
+  they do not run, SessionStart included.
+- Supervisor health no longer raises `observation_unavailable` for a healthy
+  Claude session whose first prompt (a pasted image, say) is larger than the
+  64 KiB the checker reads from the start of a transcript. It takes the
+  session's project and id from the latest rows instead, if they match.
+- A model that rejects a low reasoning effort (`minimal`, `none`) keeps the
+  higher efforts it accepts. The rejection used to mark the model as taking no
+  effort at all, so every later call on it, high-effort ones included, was
+  sent without one.
+- An ignored reminder no longer re-notifies every 20 minutes forever. Each
+  consecutive automatic snooze doubles the last (15 min, 30 min, 1 h, ...) up
+  to `reminders.auto_snooze_max` (default 24 h). A manual snooze, or a
+  recurring reminder's next occurrence, starts the backoff over.
+- Packaged Claude plugin hooks expand `${CLAUDE_PLUGIN_ROOT}`.  The generated
+  commands single-quoted it, so bash ran the literal path relative to the
+  session's cwd and every hook failed with "No such file or directory".
+
 ## [0.48.1] - 2026-10-06
 
 ### Fixed
